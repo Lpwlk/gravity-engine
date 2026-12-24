@@ -3,7 +3,7 @@ use gravity_engine::headless;
 use gravity_engine::sim::cpu::CpuEngine;
 use gravity_engine::sim::diagnostics::measure;
 use gravity_engine::sim::presets::Preset;
-use gravity_engine::sim::{BackendKind, Body, Edit, Integrator, SimParams, Simulation};
+use gravity_engine::sim::{BackendKind, Body, Edit, Integrator, SimParams, Simulation, Solver};
 
 fn energy(engine: &mut CpuEngine, bodies: &[Body], p: &SimParams) -> f64 {
     let mut bodies = bodies.to_vec();
@@ -461,4 +461,366 @@ fn trails_follow_the_path_through_close_encounters() {
         worst < 2.0 * resolution,
         "trail strays {worst:.2e} from the true path"
     );
+}
+
+/// Start a step on the GPU backend with a budget too small to finish it in one frame.
+fn gpu_mid_step(
+    device: &eframe::wgpu::Device,
+    queue: &eframe::wgpu::Queue,
+    s: &gravity_engine::sim::presets::Scenario,
+) -> Simulation {
+    let mut sim = Simulation::new(device, queue, s.bodies.clone(), s.params, BackendKind::Gpu);
+    sim.advance(0);
+    sim.sync();
+    sim.frame_budget = Some(std::time::Duration::from_micros(1));
+    assert_eq!(sim.advance(1), 0, "the step was not split");
+    sim.frame_budget = None;
+    sim
+}
+
+/// Adding a body while a step is spread over frames must not lose the forces summed so far,
+/// even when the buffers have to grow.
+#[test]
+fn adding_a_body_mid_step_keeps_partial_forces() {
+    let Some((device, queue)) = gpu() else { return };
+    // 4096 fills the buffers exactly (adding grows them); 4000 leaves room.
+    for n in [4_000, 4_096] {
+        let s = Preset::Plummer.build(n, 1);
+        let ghost = Body::new("ghost", 0.0, DVec3::splat(5.0), DVec3::ZERO);
+        let mut a = gpu_mid_step(&device, &queue, &s);
+        a.apply(Edit::Add(ghost));
+        a.advance(1);
+        a.sync();
+        let mut b = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+        b.advance(1);
+        b.sync();
+        assert_eq!((a.steps(), b.steps()), (1, 1));
+        let worst = (0..n)
+            .map(|i| (a.bodies()[i].vel - b.bodies()[i].vel).length())
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-5, "N={n}: velocities off by {worst}");
+        // The newcomer joined after the step opened: it only starts moving with the next one.
+        assert_eq!(a.bodies()[n].vel, DVec3::ZERO);
+    }
+}
+
+/// Changing dt while a step is spread over frames only affects the next step.
+#[test]
+fn changing_dt_mid_step_keeps_the_clock_right() {
+    let Some((device, queue)) = gpu() else { return };
+    let s = Preset::Plummer.build(4_096, 1);
+    let dt = s.params.dt;
+    let mut a = gpu_mid_step(&device, &queue, &s);
+    a.set_params(SimParams {
+        dt: -dt,
+        ..s.params
+    });
+    assert_eq!(a.advance(1), 1);
+    assert_eq!(a.time(), dt, "the step in progress keeps its own dt");
+    a.advance(1);
+    a.sync();
+    assert_eq!(a.time(), 0.0);
+    let worst = (a.bodies().iter().zip(&s.bodies))
+        .map(|(x, y)| (x.pos - y.pos).length())
+        .fold(0.0, f64::max);
+    assert!(worst < 1e-5, "stepping back missed the start by {worst}");
+}
+
+/// The UI's copy of the state must keep refreshing when steps span many frames and the app
+/// asks for several per frame (so frames almost never end between two steps).
+#[test]
+fn state_refreshes_while_steps_are_sliced() {
+    use std::time::Duration;
+    let Some((device, queue)) = gpu() else { return };
+    let s = Preset::Plummer.build(8_192, 1);
+    let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+    sim.frame_budget = Some(Duration::from_micros(700)); // about a quarter of a step
+    for _ in 0..200 {
+        sim.advance(4);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let (steps, samples) = (sim.steps(), sim.diagnostics().history.len());
+    assert!(steps > 5, "only {steps} steps");
+    assert!(
+        samples as u64 * 2 > steps,
+        "{samples} refreshes in {steps} steps"
+    );
+}
+
+/// Accelerations of `bodies`, read off the velocities after one tiny step from rest.
+fn gpu_forces(
+    device: &eframe::wgpu::Device,
+    queue: &eframe::wgpu::Queue,
+    s: &gravity_engine::sim::presets::Scenario,
+    solver: Solver,
+    theta: f64,
+) -> (Vec<DVec3>, f64) {
+    let mut bodies = s.bodies.clone();
+    bodies.iter_mut().for_each(|b| b.vel = DVec3::ZERO);
+    let p = SimParams {
+        dt: 1e-6,
+        integrator: Integrator::Leapfrog,
+        solver,
+        theta,
+        ..s.params
+    };
+    let mut sim = Simulation::new(device, queue, bodies, p, BackendKind::Gpu);
+    sim.advance(1);
+    sim.sync();
+    (
+        sim.bodies().iter().map(|b| b.vel * 1e6).collect(),
+        sim.diagnostics().latest().unwrap().potential,
+    )
+}
+
+#[test]
+fn barnes_hut_matches_direct_summation() {
+    let Some((device, queue)) = gpu() else { return };
+    // Sizes around the leaf (8), group (64), sort block (256) and prefix-sum boundaries, plus a
+    // clustered system large enough for real cells.
+    for (preset, sizes) in [
+        (Preset::Plummer, &[16usize, 63, 65, 257, 1_000, 20_000][..]),
+        (Preset::GalaxyCollision, &[20_000][..]),
+    ] {
+        for &n in sizes {
+            let s = preset.build(n, 3);
+            let (exact, u) = gpu_forces(&device, &queue, &s, Solver::Direct, 0.7);
+            for (theta, median, p99) in [(0.5, 1e-3, 4e-3), (0.7, 3e-3, 1.5e-2)] {
+                let (tree, ut) = gpu_forces(&device, &queue, &s, Solver::BarnesHut, theta);
+                let mut err: Vec<f64> = (tree.iter().zip(&exact))
+                    .map(|(a, b)| (*a - *b).length() / b.length())
+                    .collect();
+                err.sort_by(f64::total_cmp);
+                let (m, p) = (err[n / 2], err[n * 99 / 100]);
+                assert!(
+                    m < median && p < p99,
+                    "{preset:?} N={n} θ={theta}: median {m:.1e}, 99 % {p:.1e}"
+                );
+                assert!(((ut - u) / u).abs() < 1e-3, "potential {ut} vs {u}");
+            }
+        }
+    }
+}
+
+/// A long tree run stays physical, across many re-sorts.
+#[test]
+fn barnes_hut_conserves_energy_and_momentum() {
+    let Some((device, queue)) = gpu() else { return };
+    let s = Preset::Plummer.build(10_000, 1);
+    assert_eq!(s.params.solver, Solver::BarnesHut);
+    let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+    sim.advance(0);
+    sim.sync();
+    for _ in 0..50 {
+        sim.advance(10);
+    }
+    sim.sync();
+    let d = sim.diagnostics().latest().unwrap();
+    eprintln!(
+        "tree, 500 steps: ΔE/E = {:.1e}, |P| = {:.1e}",
+        d.de_rel,
+        d.momentum.length()
+    );
+    assert!(d.de_rel.abs() < 1e-3, "energy drift {}", d.de_rel);
+    assert!(
+        d.momentum.length() < 1e-3,
+        "momentum {}",
+        d.momentum.length()
+    );
+}
+
+/// Slicing and live edits (including growth in the middle of a step) work with the tree too.
+#[test]
+fn barnes_hut_survives_slicing_and_edits() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut s = Preset::Plummer.build(4_096, 2);
+    s.params.solver = Solver::BarnesHut;
+    s.params.integrator = Integrator::Yoshida4;
+    let mut whole = Simulation::new(
+        &device,
+        &queue,
+        s.bodies.clone(),
+        s.params,
+        BackendKind::Gpu,
+    );
+    whole.advance(3);
+    whole.sync();
+    let mut sliced = gpu_mid_step(&device, &queue, &s);
+    sliced.frame_budget = Some(std::time::Duration::from_micros(100));
+    let mut frames = 0;
+    while sliced.steps() < 3 {
+        sliced.advance(3 - sliced.steps() as u32);
+        frames += 1;
+        if frames == 2 {
+            // Massless, so nobody else notices; fills the buffers past capacity mid-step.
+            sliced.apply(Edit::Add(Body::new(
+                "ghost",
+                0.0,
+                DVec3::splat(3.0),
+                DVec3::ZERO,
+            )));
+        }
+    }
+    sliced.sync();
+    assert!(frames > 9, "not sliced ({frames} frames)");
+    let worst = (whole.bodies().iter().zip(sliced.bodies()))
+        .map(|(a, b)| (a.pos - b.pos).length())
+        .fold(0.0, f64::max);
+    assert!(worst < 1e-4, "sliced and whole steps differ by {worst}");
+    let ghost = &sliced.bodies()[4_096];
+    assert!(ghost.vel.dot(ghost.pos) < 0.0, "the newcomer falls inwards");
+
+    // A heavy newcomer pulls; once removed, it no longer does.
+    let probe = sliced.bodies()[4_096].clone();
+    let heavy = probe.pos + DVec3::X;
+    sliced.frame_budget = None;
+    sliced.apply(Edit::Add(Body::new("heavy", 50.0, heavy, DVec3::ZERO)));
+    sliced.advance(5);
+    sliced.sync();
+    let pulled = sliced.bodies()[4_096].vel - probe.vel;
+    let expected = 50.0 * 5.0 * s.params.dt;
+    assert!(
+        (pulled.x / expected - 1.0).abs() < 0.1,
+        "{pulled} vs {expected}"
+    );
+    sliced.apply(Edit::Remove(4_097));
+    sliced.sync();
+    let before = sliced.bodies()[4_096].vel;
+    sliced.advance(5);
+    sliced.sync();
+    let after = sliced.bodies()[4_096].vel;
+    assert!(
+        (after - before).length() < 0.02 * expected,
+        "removed body still pulls"
+    );
+}
+
+/// The chaos view: copies of a stable orbit stay close, copies of a chaotic one diverge
+/// exponentially, and restarting from an edit works.
+#[test]
+fn chaos_view_tells_chaotic_from_regular() {
+    use gravity_engine::sim::ChaosOptions;
+    let Some((device, queue)) = gpu() else { return };
+    let options = ChaosOptions {
+        copies: 32,
+        amplitude: 1e-9,
+        ..Default::default()
+    };
+    let run = |preset: Preset, until: f64| {
+        let s = preset.build(0, 0);
+        let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Cpu);
+        sim.set_chaos(Some(options));
+        while sim.time() < until {
+            sim.advance_for(u32::MAX, 0.05);
+        }
+        sim
+    };
+    let regular = run(Preset::FigureEight, 40.0);
+    let chaotic = run(Preset::Pythagorean, 40.0);
+    let growth = |sim: &Simulation| {
+        let h = &sim.ensemble().unwrap().history;
+        (h[0].median, h.last().unwrap().median)
+    };
+    let ((r0, r1), (c0, c1)) = (growth(&regular), growth(&chaotic));
+    eprintln!(
+        "figure-eight {r0:.1e} → {r1:.1e}; pythagorean {c0:.1e} → {c1:.1e}, λ = {:?}",
+        chaotic.ensemble().unwrap().lyapunov()
+    );
+    // Same steps, so only the perturbation shows: the first distance is the one put in.
+    assert!((1e-10..1e-9).contains(&r0) && (1e-10..1e-9).contains(&c0));
+    assert!(r1 < 1e-6, "copies of a stable orbit drifted to {r1}");
+    assert!(c1 > 1e3 * r1, "copies of a chaotic system stayed at {c1}");
+    assert!(chaotic.ensemble().unwrap().lyapunov().unwrap() > 0.1);
+    assert!(regular.ensemble().unwrap().lyapunov().is_none());
+
+    let mut sim = chaotic;
+    sim.apply(Edit::Kick(0, DVec3::X));
+    assert!(sim.ensemble().unwrap().history.is_empty(), "not restarted");
+    assert_eq!(sim.scene().1, 33 * 3);
+    sim.set_backend(BackendKind::Gpu);
+    assert!(sim.ensemble().is_none());
+}
+
+/// A steeply inclined companion trades the planet's inclination for eccentricity
+/// (quadrupole theory for a massless planet: e_max = sqrt(1 − 5/3 cos² i)).
+#[test]
+fn kozai_lidov_cycle_reaches_the_predicted_eccentricity() {
+    use gravity_engine::sim::kepler::osculating;
+    let peak = |inclination: f64| {
+        let s = Preset::KozaiLidov.build_with(0, 0, inclination);
+        let mut e = CpuEngine::new(&s.bodies);
+        let mu = s.bodies[0].mass + s.bodies[1].mass;
+        let (mut t, mut best, mut when) = (0.0, 0.0f64, 0.0);
+        while t < 6000.0 {
+            t += e.advance(&s.params, 200, f64::INFINITY, f64::INFINITY).1;
+            let o = osculating(e.pos[1] - e.pos[0], e.vel[1] - e.vel[0], mu).unwrap();
+            if o.e > best {
+                (best, when) = (o.e, t);
+            }
+        }
+        eprintln!("i = {inclination}°: highest e at t = {when:.0}");
+        best
+    };
+    let (steep, shallow) = (peak(75.0), peak(20.0));
+    let theory = (1.0 - 5.0 / 3.0 * 75f64.to_radians().cos().powi(2)).sqrt();
+    eprintln!("e_max: 75° {steep:.3} (theory {theory:.3}), 20° {shallow:.3}");
+    assert!((steep - theory).abs() < 0.05);
+    assert!(shallow < 0.15);
+}
+
+/// Most asteroids that start near L4 and L5 are still there after 500 years.
+#[test]
+fn trojans_stay_near_the_lagrange_points() {
+    let s = Preset::Trojans.build(500, 3);
+    let mut e = CpuEngine::new(&s.bodies);
+    let steps = (500.0 / s.params.dt) as u32;
+    e.step(&s.params, steps);
+    let angle = |i: usize| {
+        let d = e.pos[i] - e.pos[0];
+        d.y.atan2(d.x)
+    };
+    let (mut kept, mut total) = (0, 0);
+    for (i, b) in s.bodies.iter().enumerate() {
+        let side = match b.name.split(' ').next() {
+            Some("Greek") => 1.0,
+            Some("Trojan") => -1.0,
+            _ => continue,
+        };
+        let lead = side * (angle(i) - angle(1));
+        let lead = lead.rem_euclid(std::f64::consts::TAU).to_degrees();
+        total += 1;
+        kept += usize::from((15.0..175.0).contains(&lead));
+    }
+    eprintln!("{kept} of {total} still in their camp");
+    assert!(kept * 10 > total * 9);
+}
+
+/// The galaxy starts close to equilibrium: neither the disk nor the halo collapses or flies apart.
+/// Sizes are taken about each component's own centre, which wanders a little. With far fewer
+/// bodies, the heavy halo particles visibly heat the bulge.
+#[test]
+fn halo_galaxy_starts_in_equilibrium() {
+    let Some((device, queue)) = gpu() else { return };
+    let s = Preset::HaloGalaxy.build(60_000, 1);
+    let median = |bodies: &[Body], kind: &str| {
+        let of_kind = || bodies.iter().filter(|b| b.name.starts_with(kind));
+        let centre = of_kind().map(|b| b.pos).sum::<DVec3>() / of_kind().count() as f64;
+        let mut r: Vec<f64> = of_kind().map(|b| (b.pos - centre).length()).collect();
+        r.sort_by(f64::total_cmp);
+        r[r.len() / 2]
+    };
+    let before = ["star", "bulge", "dark"].map(|k| median(&s.bodies, k));
+    let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+    while sim.time() < 5.0 {
+        sim.advance_for(8, f64::INFINITY);
+        device
+            .poll(eframe::wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    }
+    sim.sync();
+    let after = ["star", "bulge", "dark"].map(|k| median(sim.bodies(), k));
+    eprintln!("median radii (disk, bulge, halo): {before:.3?} → {after:.3?}");
+    for (a, b) in before.iter().zip(after) {
+        assert!((b / a - 1.0).abs() < 0.15, "{a} → {b}");
+    }
 }

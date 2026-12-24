@@ -6,7 +6,7 @@ use glam::{DQuat, DVec3};
 
 use super::body::{Body, to_com_frame};
 use super::kepler::{Elements, circular_orbit, elements_to_state};
-use super::params::{BackendKind, Integrator, SimParams};
+use super::params::{BackendKind, Integrator, SimParams, Solver};
 
 /// Suggested view and pacing for a scenario.
 #[derive(Clone, Debug)]
@@ -15,8 +15,14 @@ pub struct ViewHints {
     /// Camera elevation above the XY plane (radians).
     pub pitch: f32,
     pub follow: Option<usize>,
+    /// Turn the view with body `.0` as it orbits body `.1`.
+    pub corotate: Option<(usize, usize)>,
+    /// Draw trails relative to this body.
+    pub trail_ref: Option<usize>,
+    pub selected: Option<usize>,
     pub trails: bool,
     pub trail_len: u32,
+    pub trail_alpha: f32,
     /// Pacing by steps: steps per frame (an upper bound under the frame budget).
     pub steps_per_frame: u32,
     /// Pacing by simulated time: time units per real second. Takes precedence over
@@ -37,8 +43,12 @@ impl Default for ViewHints {
             distance: 5.0,
             pitch: 0.5,
             follow: None,
+            corotate: None,
+            trail_ref: None,
+            selected: None,
             trails: true,
             trail_len: 512,
+            trail_alpha: 0.3,
             steps_per_frame: 4,
             speed: None,
             point_px: 5.0,
@@ -109,6 +119,10 @@ pub enum Preset {
     Plummer,
     GalaxyCollision,
     RotatingCollapse,
+    HaloGalaxy,
+    KozaiLidov,
+    Trojans,
+    SaturnRings,
 }
 
 /// A continuous parameter a preset exposes in the UI.
@@ -122,7 +136,7 @@ pub struct Knob {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 15] = [
+    pub const ALL: [Preset; 19] = [
         Self::FigureEight,
         Self::FigureEightPerturbed,
         Self::FigureEightUnequal,
@@ -135,8 +149,12 @@ impl Preset {
         Self::Periodic(Orbit::Dragonfly),
         Self::Periodic(Orbit::Bumblebee),
         Self::SolarSystem,
+        Self::SaturnRings,
+        Self::Trojans,
+        Self::KozaiLidov,
         Self::Plummer,
         Self::GalaxyCollision,
+        Self::HaloGalaxy,
         Self::RotatingCollapse,
     ];
 
@@ -149,8 +167,10 @@ impl Preset {
             | Self::FigureEightIntruder
             | Self::Pythagorean => "Few bodies",
             Self::Periodic(_) => "Periodic three-body orbits",
-            Self::SolarSystem => "Planetary",
-            Self::Plummer | Self::GalaxyCollision | Self::RotatingCollapse => "Many bodies",
+            Self::SolarSystem | Self::SaturnRings | Self::Trojans | Self::KozaiLidov => "Planetary",
+            Self::Plummer | Self::GalaxyCollision | Self::HaloGalaxy | Self::RotatingCollapse => {
+                "Many bodies"
+            }
         }
     }
 
@@ -167,6 +187,10 @@ impl Preset {
             Self::Plummer => "plummer".into(),
             Self::GalaxyCollision => "galaxies".into(),
             Self::RotatingCollapse => "collapse".into(),
+            Self::HaloGalaxy => "halo-galaxy".into(),
+            Self::KozaiLidov => "kozai-lidov".into(),
+            Self::Trojans => "trojans".into(),
+            Self::SaturnRings => "saturn".into(),
         }
     }
 
@@ -186,6 +210,10 @@ impl Preset {
             Self::Plummer => "Plummer cluster".into(),
             Self::GalaxyCollision => "Galaxy collision".into(),
             Self::RotatingCollapse => "Rotating cold collapse".into(),
+            Self::HaloGalaxy => "Galaxy in a dark matter halo".into(),
+            Self::KozaiLidov => "Kozai–Lidov triple".into(),
+            Self::Trojans => "Trojan asteroids".into(),
+            Self::SaturnRings => "Saturn's rings".into(),
         }
     }
 
@@ -218,6 +246,22 @@ impl Preset {
                 .into(),
             Self::Plummer => "Star cluster in virial equilibrium (Hénon units: G = M = 1, E = −1/4).".into(),
             Self::GalaxyCollision => "Two disk galaxies on a bound encounter. Watch the tidal tails form.".into(),
+            Self::HaloGalaxy => "A disk of stars with a bulge, in a live dark matter halo (violet). The \
+                 halo steadies the disk: set its mass to 0 and a bar soon forms and stirs it up. \
+                 Units: disk mass = disk scale length = G = 1."
+                .into(),
+            Self::KozaiLidov => "A planet around a star with a distant companion on a tilted orbit. \
+                 Above about 39° the planet's orbit trades inclination for eccentricity and back, \
+                 over hundreds of orbits. Watch e and i in the Orbit plot."
+                .into(),
+            Self::Trojans => "Asteroids sharing Jupiter's orbit, 60° ahead of it (Greeks) and behind \
+                 (Trojans), with some main-belt asteroids inside. The view turns with Jupiter, so \
+                 their slow tadpole-shaped swings around L4 and L5 show. AU, yr."
+                .into(),
+            Self::SaturnRings => "Massless ring particles from the C ring to the F ring, and the moons that \
+                 shape them: Pan keeps the Encke gap open, Prometheus and Pandora disturb the F ring. \
+                 The moons are made heavier so that it shows within minutes. Saturn radii, hours."
+                .into(),
             Self::RotatingCollapse => "A cold, slowly rotating uniform sphere collapses and virialises.".into(),
         }
     }
@@ -225,9 +269,12 @@ impl Preset {
     /// `(min, max, default)` body count for scalable presets.
     pub fn n_range(self) -> Option<(usize, usize, usize)> {
         match self {
-            Self::Plummer => Some((16, 262_144, 4_096)),
-            Self::GalaxyCollision => Some((1_024, 262_144, 16_384)),
-            Self::RotatingCollapse => Some((256, 262_144, 16_384)),
+            Self::Plummer => Some((16, 1_048_576, 4_096)),
+            Self::GalaxyCollision => Some((1_024, 1_048_576, 16_384)),
+            Self::RotatingCollapse => Some((256, 1_048_576, 16_384)),
+            Self::HaloGalaxy => Some((4_096, 1_048_576, 100_000)),
+            Self::Trojans => Some((256, 65_536, 4_000)),
+            Self::SaturnRings => Some((4_096, 1_048_576, 100_000)),
             _ => None,
         }
     }
@@ -246,6 +293,10 @@ impl Preset {
             Self::FigureEightPerturbed => knob("velocity scale", 0.5, 1.5, 0.92, false),
             Self::FigureEightUnequal => knob("mass of C", 0.1, 5.0, 1.4, true),
             Self::FigureEightIntruder => knob("intruder mass", 0.001, 3.0, 0.3, true),
+            Self::HaloGalaxy => knob("halo mass / disk mass", 0.0, 30.0, 10.0, false),
+            Self::KozaiLidov => knob("inclination (°)", 0.0, 90.0, 75.0, false),
+            Self::Trojans => knob("Jupiter's mass × real", 0.1, 50.0, 1.0, true),
+            Self::SaturnRings => knob("moons' mass × real", 1.0, 3000.0, 300.0, true),
             Self::Periodic(_) => knob("velocity perturbation (%)", 0.0, 5.0, 0.0, false),
             _ => None,
         }
@@ -268,6 +319,10 @@ impl Preset {
             Self::Plummer => plummer(n, seed),
             Self::GalaxyCollision => galaxy_collision(n, seed),
             Self::RotatingCollapse => rotating_collapse(n, seed),
+            Self::HaloGalaxy => halo_galaxy(n, seed, knob),
+            Self::KozaiLidov => kozai_lidov(knob),
+            Self::Trojans => trojans(n, seed, knob),
+            Self::SaturnRings => saturn_rings(n, seed, knob),
         }
     }
 }
@@ -296,6 +351,7 @@ fn few_body_params() -> SimParams {
         softening: 0.0,
         integrator: Integrator::Yoshida4,
         adaptive_eta: Some(0.01),
+        ..Default::default()
     }
 }
 
@@ -346,6 +402,7 @@ fn figure_eight() -> Scenario {
         softening: 0.0,
         integrator: Integrator::Yoshida4,
         adaptive_eta: None,
+        ..Default::default()
     };
     few_body_scenario(
         "figure-eight".into(),
@@ -474,6 +531,7 @@ fn solar_system() -> Scenario {
             softening: 0.0,
             integrator: Integrator::Yoshida4,
             adaptive_eta: None,
+            ..Default::default()
         },
         backend: BackendKind::Cpu,
         time_unit: "yr",
@@ -585,7 +643,8 @@ fn plummer(n: usize, seed: u64) -> Scenario {
             g: 1.0,
             softening,
             integrator: Integrator::Leapfrog,
-            adaptive_eta: None,
+            solver: Solver::for_size(n),
+            ..Default::default()
         },
         backend: default_backend(n),
         time_unit: "",
@@ -685,7 +744,8 @@ fn galaxy_collision(n: usize, seed: u64) -> Scenario {
             g: 1.0,
             softening: 0.025,
             integrator: Integrator::Leapfrog,
-            adaptive_eta: None,
+            solver: Solver::for_size(n),
+            ..Default::default()
         },
         backend: default_backend(n),
         time_unit: "",
@@ -731,7 +791,8 @@ fn rotating_collapse(n: usize, seed: u64) -> Scenario {
             g: 1.0,
             softening: 0.02,
             integrator: Integrator::Leapfrog,
-            adaptive_eta: None,
+            solver: Solver::for_size(n),
+            ..Default::default()
         },
         backend: default_backend(n),
         time_unit: "",
@@ -744,6 +805,412 @@ fn rotating_collapse(n: usize, seed: u64) -> Scenario {
             grid: false,
             color_by_speed: true,
             speed_scale: 2.0,
+            ..Default::default()
+        },
+    }
+}
+
+/// Saturn, its rings and the moons that shape them. The ring particles have no mass, so every
+/// force pass costs only (bodies × moons) and is exact.
+fn saturn_rings(n: usize, seed: u64, moon_mass: f64) -> Scenario {
+    let mut rng = Rng::new(seed);
+    // Units: Saturn's equatorial radius (60 268 km), hours, Saturn's mass.
+    const KM: f64 = 1.0 / 60_268.0;
+    const KG: f64 = 1.0 / 5.683_4e26;
+    let g = 3.793_12e7 * KM * KM * KM * 3600.0 * 3600.0;
+    let mut bodies = vec![
+        Body::new("Saturn", 1.0, DVec3::ZERO, DVec3::ZERO)
+            .with_radius(1.0)
+            .with_color([0.8, 0.62, 0.36]),
+    ];
+    // name, orbit radius [km], mass [kg], drawn radius [Saturn radii]
+    for (name, a, mass, radius) in [
+        ("Pan", 133_584.0, 4.95e15, 0.005),
+        ("Prometheus", 139_380.0, 1.595e17, 0.007),
+        ("Pandora", 141_720.0, 1.371e17, 0.007),
+        ("Janus", 151_460.0, 1.898e18, 0.009),
+        ("Mimas", 185_539.0, 3.75e19, 0.013),
+        ("Enceladus", 237_948.0, 1.080e20, 0.015),
+    ] {
+        let (p, v) = circular_orbit(g, a * KM, rng.range(0.0, TAU), DVec3::Z);
+        bodies.push(
+            Body::new(name, mass * KG * moon_mass, p, v)
+                .with_radius(radius)
+                .with_color([0.75, 0.9, 1.0]),
+        );
+    }
+    // name, inner and outer edge [km], relative surface density, colour
+    let rings = [
+        ("C ring", 74_658.0, 92_000.0, 0.25, [0.45, 0.37, 0.3]),
+        ("B ring", 92_000.0, 117_580.0, 1.0, [1.0, 0.86, 0.66]),
+        (
+            "Cassini Division",
+            117_580.0,
+            122_170.0,
+            0.08,
+            [0.5, 0.45, 0.4],
+        ),
+        ("A ring", 122_170.0, 133_420.0, 0.6, [0.8, 0.74, 0.65]),
+        (
+            "A ring, outer",
+            133_745.0,
+            136_775.0,
+            0.6,
+            [0.8, 0.74, 0.65],
+        ),
+        ("F ring", 140_130.0, 140_230.0, 1.5, [0.9, 0.95, 1.0]),
+    ];
+    let weight = |r: &(&str, f64, f64, f64, [f32; 3])| (r.2 * r.2 - r.1 * r.1) * r.3;
+    let total: f64 = rings.iter().map(weight).sum();
+    for i in bodies.len()..n {
+        let mut pick = rng.f64() * total;
+        let ring = rings
+            .iter()
+            .find(|r| {
+                pick -= weight(r);
+                pick <= 0.0
+            })
+            .unwrap_or(&rings[1]);
+        let r2 = rng.range(ring.1 * ring.1, ring.2 * ring.2);
+        let (p, v) = circular_orbit(g, r2.sqrt() * KM, rng.range(0.0, TAU), DVec3::Z);
+        let shade = 0.75 + 0.25 * rng.f64() as f32;
+        bodies.push(
+            Body::new(
+                format!("{} {i}", ring.0),
+                0.0,
+                p,
+                v + DVec3::Z * (1e-5 * rng.normal()),
+            )
+            .with_color(ring.4.map(|c| c * shade)),
+        );
+    }
+    Scenario {
+        name: format!("saturn-rings-{n}"),
+        bodies,
+        params: SimParams {
+            dt: 0.04,
+            g,
+            softening: 1e-3,
+            integrator: Integrator::Leapfrog,
+            ..Default::default()
+        },
+        backend: default_backend(n),
+        time_unit: "h",
+        view: ViewHints {
+            distance: 6.5,
+            pitch: 0.45,
+            follow: Some(0),
+            trails: false,
+            steps_per_frame: 2,
+            point_px: 1.5,
+            brightness: (90.0 / (n as f32).sqrt()).clamp(0.08, 1.0),
+            glow: 0.15,
+            grid: false,
+            ..Default::default()
+        },
+    }
+}
+
+/// Jupiter's Trojan asteroids, seen in the frame that turns with Jupiter.
+fn trojans(n: usize, seed: u64, jupiter_mass: f64) -> Scenario {
+    let mut rng = Rng::new(seed);
+    let g = 4.0 * PI * PI;
+    let mass = 9.547_9e-4 * jupiter_mass;
+    let a_jupiter = 5.202_887;
+    let el = Elements {
+        a: a_jupiter,
+        e: 0.048_386,
+        inc: 0.0,
+        raan: 0.0,
+        argp: 0.0,
+        mean_anomaly: 0.0,
+    };
+    let (p, v) = elements_to_state(&el, g * (1.0 + mass));
+    let mut bodies = vec![
+        Body::new("Sun", 1.0, DVec3::ZERO, DVec3::ZERO)
+            .with_radius(0.12)
+            .with_color([1.0, 0.8, 0.45]),
+        Body::new("Jupiter", mass, p, v)
+            .with_radius(0.08)
+            .with_color([0.95, 0.75, 0.55]),
+    ];
+    for i in bodies.len()..n {
+        // Two camps 60° ahead of and behind Jupiter, plus some of the main belt for contrast.
+        let (name, a, lead, color) = match i % 5 {
+            0 | 1 => ("Greek", a_jupiter, 60.0, [0.35, 0.8, 1.0]),
+            2 | 3 => ("Trojan", a_jupiter, -60.0, [1.0, 0.5, 0.25]),
+            _ => (
+                "belt",
+                rng.range(2.2, 3.3),
+                rng.range(-180.0, 180.0),
+                [0.3, 0.3, 0.33],
+            ),
+        };
+        let spread = if name == "belt" { 0.0 } else { 1.0 };
+        let argp = rng.range(0.0, TAU);
+        let longitude = (lead + spread * 10.0 * rng.normal()).to_radians();
+        let el = Elements {
+            a: a + spread * 0.035 * rng.normal(),
+            e: (0.04 * rng.normal()).abs().min(0.3),
+            inc: (6.0 * rng.normal()).to_radians().abs(),
+            raan: 0.0,
+            argp,
+            mean_anomaly: longitude - argp,
+        };
+        let (p, v) = elements_to_state(&el, g);
+        bodies.push(Body::new(format!("{name} {i}"), 0.0, p, v).with_color(color));
+    }
+    to_com_frame(&mut bodies);
+    Scenario {
+        name: format!("trojans-{n}"),
+        bodies,
+        params: SimParams {
+            dt: 0.02,
+            g,
+            integrator: Integrator::Leapfrog,
+            ..Default::default()
+        },
+        backend: default_backend(n),
+        time_unit: "yr",
+        view: ViewHints {
+            distance: 15.0,
+            pitch: 1.3,
+            follow: Some(0),
+            corotate: Some((1, 0)),
+            trail_len: 512,
+            trail_alpha: 0.03,
+            steps_per_frame: 8,
+            point_px: 2.5,
+            glow: 0.8,
+            ..Default::default()
+        },
+    }
+}
+
+/// A hierarchical triple whose outer orbit is steeply inclined to the inner one.
+fn kozai_lidov(inclination: f64) -> Scenario {
+    let (star, planet, companion) = (1.0, 1e-3, 1.0);
+    let (a_in, a_out) = (1.0, 8.0);
+    // The companion orbits in the XY plane, so the planet's inclination to that plane is the
+    // one that matters.
+    let el = Elements {
+        a: a_in,
+        e: 0.01,
+        inc: inclination.to_radians(),
+        raan: 0.0,
+        argp: 0.0,
+        mean_anomaly: 0.0,
+    };
+    let (p, v) = elements_to_state(&el, star + planet);
+    let (q, w) = circular_orbit(star + planet + companion, a_out, 0.6, DVec3::Z);
+    let bodies = vec![
+        Body::new("star", star, DVec3::ZERO, DVec3::ZERO),
+        Body::new("planet", planet, p, v),
+        Body::new("companion", companion, q, w),
+    ];
+    let mut s = few_body_scenario(
+        format!("kozai-lidov-{inclination:.0}"),
+        bodies,
+        few_body_params(),
+        5.0,
+        50.0,
+        2500,
+    );
+    s.params.dt = 0.05;
+    s.view.pitch = 0.6;
+    s.view.follow = Some(0);
+    s.view.trail_ref = Some(0);
+    s.view.selected = Some(1);
+    for (b, (radius, color)) in s.bodies.iter_mut().zip([
+        (0.08, [1.0, 0.8, 0.45]),
+        (0.03, [0.35, 0.7, 1.0]),
+        (0.08, [1.0, 0.42, 0.32]),
+    ]) {
+        b.radius = radius;
+        b.color = color;
+    }
+    s
+}
+
+/// Radial profile of a spherical mass model, tabulated on a logarithmic grid.
+struct Profile {
+    r: Vec<f64>,
+    /// Enclosed mass (all components).
+    mass: Vec<f64>,
+    /// Potential.
+    phi: Vec<f64>,
+}
+
+impl Profile {
+    fn new(enclosed: impl Fn(f64) -> f64) -> Self {
+        let r: Vec<f64> = (0..800)
+            .map(|k| 1e-3 * 1e5f64.powf(k as f64 / 799.0))
+            .collect();
+        let mass: Vec<f64> = r.iter().map(|&r| enclosed(r)).collect();
+        let mut phi = vec![0.0; r.len()];
+        let last = r.len() - 1;
+        phi[last] = -mass[last] / r[last];
+        for k in (0..last).rev() {
+            let f = |k: usize| mass[k] / (r[k] * r[k]);
+            phi[k] = phi[k + 1] - 0.5 * (f(k) + f(k + 1)) * (r[k + 1] - r[k]);
+        }
+        Self { r, mass, phi }
+    }
+
+    fn at(&self, table: &[f64], r: f64) -> f64 {
+        let x = ((r.max(1e-3) / 1e-3).ln() / 1e5f64.ln() * 799.0).min(798.999);
+        let (k, f) = (x as usize, x.fract());
+        table[k] * (1.0 - f) + table[k + 1] * f
+    }
+
+    /// Radial velocity dispersion of an isotropic component of density `rho` in equilibrium
+    /// (Jeans equation): σ² = 1/ρ ∫ ρ GM/r² dr.
+    fn dispersion(&self, rho: impl Fn(f64) -> f64) -> Vec<f64> {
+        let f: Vec<f64> = (self.r.iter().zip(&self.mass))
+            .map(|(&r, m)| rho(r) * m / (r * r))
+            .collect();
+        let mut sum = 0.0;
+        let mut sigma = vec![0.0; f.len()];
+        for k in (0..f.len() - 1).rev() {
+            sum += 0.5 * (f[k] + f[k + 1]) * (self.r[k + 1] - self.r[k]);
+            let rho = rho(self.r[k]);
+            sigma[k] = if rho > 0.0 { (sum / rho).sqrt() } else { 0.0 };
+        }
+        sigma
+    }
+}
+
+/// A disk galaxy with a bulge inside a live dark-matter halo. G = 1, disk mass = 1, disk scale
+/// length = 1. The bulge and halo are Hernquist (1990) spheres.
+fn halo_galaxy(n: usize, seed: u64, halo_mass: f64) -> Scenario {
+    let mut rng = Rng::new(seed);
+    let (bulge_mass, bulge_a, bulge_max) = (0.2, 0.2, 3.0);
+    let (halo_a, halo_max) = (5.0, 30.0);
+    const SOFTENING: f64 = 0.03;
+    let height = 0.08;
+    let cut = |r: f64, a: f64, max: f64| {
+        (r.min(max) / (r.min(max) + a)).powi(2) / (max / (max + a)).powi(2)
+    };
+    // Mass that would give the same pull without softening.
+    let softened = |r: f64| (r * r / (r * r + SOFTENING * SOFTENING)).powf(1.5);
+    let profile = Profile::new(|r| {
+        softened(r)
+            * (bulge_mass * cut(r, bulge_a, bulge_max) + halo_mass * cut(r, halo_a, halo_max) + 1.0
+                - (1.0 + r) * (-r).exp())
+    });
+    let halo_n = if halo_mass > 0.0 { n * 2 / 5 } else { 0 };
+    let bulge_n = n / 12;
+    let disk_n = n - halo_n - bulge_n;
+    let mut bodies = Vec::with_capacity(n);
+
+    let v_circ = |r: f64| (profile.at(&profile.mass, r) / r).sqrt();
+    for i in 0..disk_n {
+        let r = loop {
+            let r = -(rng.f64() * rng.f64()).ln(); // surface density ∝ exp(−r)
+            if r < 7.0 {
+                break r.max(0.02);
+            }
+        };
+        let z = height * (2.0 * rng.range(0.001, 0.999) - 1.0).atanh();
+        let surface = (-r).exp() / TAU;
+        let vc = v_circ(r);
+        let slope = (v_circ(1.02 * r) / v_circ(0.98 * r)).ln() / (1.02f64 / 0.98).ln();
+        // Epicycle frequency, in units of the orbital frequency.
+        let kappa = (2.0 * (1.0 + slope)).max(0.5).sqrt();
+        // Radial dispersion for Toomre Q = 1.4: stable against clumping, but cool enough for arms.
+        let sigma = (1.4 * 3.36 * surface * r / (kappa * vc)).min(0.5 * vc);
+        // Random motions support part of the disk, so it turns a little slower than v_circ.
+        let drift = sigma * sigma * (1.0 - 0.25 * kappa * kappa - 2.0 * r);
+        let mean = (vc * vc + drift).max(0.0).sqrt();
+        let phase = rng.range(0.0, TAU);
+        let (radial, along) = (
+            DVec3::new(phase.cos(), phase.sin(), 0.0),
+            DVec3::new(-phase.sin(), phase.cos(), 0.0),
+        );
+        let vel = radial * (sigma * rng.normal())
+            + along * (mean + 0.5 * kappa * sigma * rng.normal())
+            + DVec3::Z * ((PI * surface * height).sqrt() * rng.normal());
+        let blue = rng.f64() as f32;
+        bodies.push(
+            Body::new(
+                format!("star {i}"),
+                1.0 / disk_n as f64,
+                radial * r + DVec3::Z * z,
+                vel,
+            )
+            .with_color(lerp3([1.0, 0.85, 0.7], [0.45, 0.65, 1.0], blue)),
+        );
+    }
+    let mut sphere = |name: &str, count: usize, mass: f64, a: f64, max: f64, color: [f32; 3]| {
+        let rho = |r: f64| {
+            if r < max {
+                1.0 / (r * (r + a).powi(3))
+            } else {
+                0.0
+            }
+        };
+        let sigma = profile.dispersion(rho);
+        let edge = (max / (max + a)).powi(2);
+        for i in 0..count {
+            let u = (rng.f64() * edge).sqrt();
+            let r = (a * u / (1.0 - u)).max(1e-3);
+            let s = profile.at(&sigma, r);
+            let escape = (-2.0 * profile.at(&profile.phi, r)).sqrt();
+            let vel = loop {
+                let v = DVec3::new(rng.normal(), rng.normal(), rng.normal()) * s;
+                if v.length() < 0.95 * escape {
+                    break v;
+                }
+            };
+            bodies.push(
+                Body::new(
+                    format!("{name} {i}"),
+                    mass / count as f64,
+                    rng.unit_vector() * r,
+                    vel,
+                )
+                .with_color(color),
+            );
+        }
+    };
+    sphere(
+        "bulge",
+        bulge_n,
+        bulge_mass,
+        bulge_a,
+        bulge_max,
+        [1.0, 0.7, 0.35],
+    );
+    sphere(
+        "dark matter",
+        halo_n,
+        halo_mass,
+        halo_a,
+        halo_max,
+        [0.09, 0.03, 0.2],
+    );
+    to_com_frame(&mut bodies);
+    Scenario {
+        name: format!("halo-galaxy-{n}"),
+        bodies,
+        params: SimParams {
+            dt: 0.02,
+            softening: SOFTENING,
+            integrator: Integrator::Leapfrog,
+            solver: Solver::for_size(n),
+            ..Default::default()
+        },
+        backend: default_backend(n),
+        time_unit: "",
+        view: ViewHints {
+            distance: 14.0,
+            pitch: 0.8,
+            trails: false,
+            steps_per_frame: 4,
+            point_px: 1.6,
+            brightness: (110.0 / (n as f32).sqrt()).clamp(0.1, 1.0),
+            glow: 1.0,
+            grid: false,
             ..Default::default()
         },
     }

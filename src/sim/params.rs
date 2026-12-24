@@ -53,6 +53,39 @@ const CBRT2: f64 = 1.259_921_049_894_873_2;
 pub const YOSHIDA_W1: f64 = 1.0 / (2.0 - CBRT2);
 pub const YOSHIDA_W0: f64 = -CBRT2 / (2.0 - CBRT2);
 
+/// How the GPU backend computes forces. (The CPU backend always sums directly.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Solver {
+    /// Every body feels every massive body: exact, O(N · massive bodies).
+    Direct,
+    /// Distant bodies are lumped into cells: approximate (see [`SimParams::theta`]), O(N log N).
+    BarnesHut,
+}
+
+impl Solver {
+    pub const ALL: [Solver; 2] = [Self::Direct, Self::BarnesHut];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct sum (exact)",
+            Self::BarnesHut => "Barnes–Hut tree",
+        }
+    }
+
+    /// The faster solver for `n` massive bodies.
+    pub fn for_size(n: usize) -> Self {
+        if n >= TREE_MIN_BODIES {
+            Self::BarnesHut
+        } else {
+            Self::Direct
+        }
+    }
+}
+
+/// From about this many massive bodies, Barnes–Hut beats direct summation on the GPU.
+pub const TREE_MIN_BODIES: usize = 8_000;
+pub const DEFAULT_THETA: f64 = 0.6;
+
 /// Live-tunable simulation parameters, in the scenario's own units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimParams {
@@ -68,6 +101,11 @@ pub struct SimParams {
     /// at `dt`. Close encounters are resolved with small steps and calm phases move with large
     /// ones. `None`: fixed step.
     pub adaptive_eta: Option<f64>,
+    /// Force solver of the GPU backend.
+    pub solver: Solver,
+    /// Barnes–Hut opening angle: cells that look smaller than this act as a whole. Smaller is
+    /// more accurate and slower.
+    pub theta: f64,
 }
 
 impl Default for SimParams {
@@ -78,6 +116,8 @@ impl Default for SimParams {
             softening: 0.0,
             integrator: Integrator::Leapfrog,
             adaptive_eta: None,
+            solver: Solver::Direct,
+            theta: DEFAULT_THETA,
         }
     }
 }

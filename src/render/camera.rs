@@ -1,4 +1,4 @@
-use glam::{DVec3, Mat4, Vec3, Vec4};
+use glam::{DVec2, DVec3, Mat4, Vec3, Vec4};
 
 use crate::sim::Body;
 
@@ -13,6 +13,9 @@ pub struct Camera {
     pub distance: f32,
     pub offset: Vec3,
     pub follow: Option<usize>,
+    /// Turn the view with body `.0` as it orbits body `.1` (about Z), so that both appear to
+    /// stand still. Like following, this is resolved on the GPU.
+    pub corotate: Option<(usize, usize)>,
     pub fov_y: f32,
 }
 
@@ -24,6 +27,7 @@ impl Default for Camera {
             distance: 5.0,
             offset: Vec3::ZERO,
             follow: None,
+            corotate: None,
             fov_y: 45f32.to_radians(),
         }
     }
@@ -67,23 +71,40 @@ impl Camera {
         self.offset += (-right * dx + up * dy) * units_per_px;
     }
 
-    /// World-space camera target, from the CPU-side copy of the state.
-    pub fn origin(&self, bodies: &[Body]) -> DVec3 {
+    /// Position and orientation of the view's frame, from the CPU-side copy of the state.
+    pub fn frame(&self, bodies: &[Body]) -> ViewFrame {
         let base = self
             .follow
             .and_then(|i| bodies.get(i))
             .map_or(DVec3::ZERO, |b| b.pos);
-        base + self.offset.as_dvec3()
+        let direction = self
+            .corotate
+            .and_then(|(a, b)| Some(bodies.get(a)?.pos - bodies.get(b)?.pos))
+            .map(|d| d.truncate().normalize_or(DVec2::X));
+        ViewFrame {
+            base,
+            offset: self.offset.as_dvec3(),
+            direction: direction.unwrap_or(DVec2::X),
+        }
+    }
+
+    /// World-space camera target, from the CPU-side copy of the state.
+    pub fn origin(&self, bodies: &[Body]) -> DVec3 {
+        self.frame(bodies).target()
     }
 
     /// Start following `index` (or stop), keeping the view where it is.
     pub fn set_follow(&mut self, index: Option<usize>, bodies: &[Body]) {
         let here = self.origin(bodies);
         self.follow = index;
-        let base = index
-            .and_then(|i| bodies.get(i))
-            .map_or(DVec3::ZERO, |b| b.pos);
-        self.offset = (here - base).as_vec3();
+        self.offset = (self.frame(bodies).view(here) + self.offset.as_dvec3()).as_vec3();
+    }
+
+    /// Start or stop turning with a body.
+    pub fn set_corotate(&mut self, pair: Option<(usize, usize)>, bodies: &[Body]) {
+        let here = self.origin(bodies);
+        self.corotate = pair;
+        self.offset = (self.frame(bodies).view(here) + self.offset.as_dvec3()).as_vec3();
     }
 
     /// Centre on `index` and follow it.
@@ -93,8 +114,8 @@ impl Camera {
     }
 
     /// Screen position (pixels from the viewport's top-left) of a world point.
-    pub fn project(&self, world: DVec3, origin: DVec3, size: [f32; 2]) -> Option<[f32; 2]> {
-        let c = self.view_proj(size[0] / size[1]) * (world - origin).as_vec3().extend(1.0);
+    pub fn project(&self, world: DVec3, frame: &ViewFrame, size: [f32; 2]) -> Option<[f32; 2]> {
+        let c = self.view_proj(size[0] / size[1]) * frame.view(world).as_vec3().extend(1.0);
         if c.w <= 0.0 {
             return None;
         }
@@ -112,11 +133,11 @@ impl Camera {
         size: [f32; 2],
         radius_px: f32,
     ) -> Option<usize> {
-        let origin = self.origin(bodies);
+        let frame = self.frame(bodies);
         let mut best = None;
         let mut best_d2 = radius_px * radius_px;
         for (i, b) in bodies.iter().enumerate().filter(|(_, b)| b.alive) {
-            if let Some(p) = self.project(b.pos, origin, size) {
+            if let Some(p) = self.project(b.pos, &frame, size) {
                 let d2 = (p[0] - screen[0]).powi(2) + (p[1] - screen[1]).powi(2);
                 if d2 < best_d2 {
                     best_d2 = d2;
@@ -125,6 +146,27 @@ impl Camera {
             }
         }
         best
+    }
+}
+
+/// Where the view is centred and which way its X axis points.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewFrame {
+    base: DVec3,
+    offset: DVec3,
+    direction: DVec2,
+}
+
+impl ViewFrame {
+    /// World position → position relative to the camera target, in the view's frame.
+    pub fn view(&self, world: DVec3) -> DVec3 {
+        let (d, u) = (world - self.base, self.direction);
+        DVec3::new(d.x * u.x + d.y * u.y, d.y * u.x - d.x * u.y, d.z) - self.offset
+    }
+
+    fn target(&self) -> DVec3 {
+        let (o, u) = (self.offset, self.direction);
+        self.base + DVec3::new(o.x * u.x - o.y * u.y, o.y * u.x + o.x * u.y, o.z)
     }
 }
 
@@ -163,18 +205,49 @@ mod tests {
             ..Default::default()
         };
         let size = [800.0, 600.0];
-        let p = cam.project(DVec3::ZERO, DVec3::ZERO, size).unwrap();
+        let frame = cam.frame(&[]);
+        let p = cam.project(DVec3::ZERO, &frame, size).unwrap();
         assert!((p[0] - 400.0).abs() < 1e-3 && (p[1] - 300.0).abs() < 1e-3);
         // Depth of the target lies in [0, 1).
         let c = cam.view_proj(size[0] / size[1]) * Vec4::new(0.0, 0.0, 0.0, 1.0);
         assert!(c.z / c.w > 0.0 && c.z / c.w < 1.0);
         // +Z (up) projects above the centre.
-        let up = cam.project(DVec3::Z, DVec3::ZERO, size).unwrap();
+        let up = cam.project(DVec3::Z, &frame, size).unwrap();
         assert!(up[1] < 300.0);
         let bodies = vec![
             crate::sim::Body::new("a", 1.0, DVec3::new(3.0, 0.0, 0.0), DVec3::ZERO),
             crate::sim::Body::new("b", 1.0, DVec3::ZERO, DVec3::ZERO),
         ];
         assert_eq!(cam.pick(&bodies, [401.0, 299.0], size, 10.0), Some(1));
+    }
+
+    #[test]
+    fn corotating_view_keeps_the_pair_still() {
+        let mut cam = Camera {
+            follow: Some(0),
+            corotate: Some((1, 0)),
+            offset: Vec3::new(0.3, -0.2, 0.1),
+            ..Default::default()
+        };
+        let bodies = |angle: f64| {
+            let sun = DVec3::new(4.0, -1.0, 0.5);
+            let p = sun + 5.0 * DVec3::new(angle.cos(), angle.sin(), 0.0);
+            vec![
+                crate::sim::Body::new("sun", 1.0, sun, DVec3::ZERO),
+                crate::sim::Body::new("planet", 1.0, p, DVec3::ZERO),
+            ]
+        };
+        let at = |cam: &Camera, angle| {
+            let b = bodies(angle);
+            cam.project(b[1].pos, &cam.frame(&b), [800.0, 600.0])
+                .unwrap()
+        };
+        let (a, b) = (at(&cam, 0.0), at(&cam, 2.0));
+        assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3);
+        // Leaving the rotating frame doesn't move the target.
+        let b = bodies(2.0);
+        let before = cam.origin(&b);
+        cam.set_corotate(None, &b);
+        assert!((cam.origin(&b) - before).length() < 1e-6);
     }
 }

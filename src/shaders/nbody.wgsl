@@ -18,8 +18,8 @@ struct Params {
     n_ops: u32,
     first: u32,
     end: u32,
-    _pad0: u32,
-    _pad1: u32,
+    n_kick: u32,    // bodies [0, n_kick) get the closing kick (the others joined mid-step)
+    n_src: u32,     // sources are bodies [0, n_src); the rest are massless
     _pad2: u32,
 }
 
@@ -113,14 +113,14 @@ fn force_kick(
     if !in_range {
         return;
     }
-    if P.end < P.n {
+    if P.end < P.n_src {
         acc[i] = vec4<f32>(a, phi);
         return;
     }
     a *= P.g;
     acc[i] = vec4<f32>(a, phi * P.g);
     let v = vel[i];
-    if v.w != 0.0 {
+    if v.w != 0.0 && i < P.n_kick {
         vel[i] = vec4<f32>(v.xyz + a * P.kick2, v.w);
     }
 }

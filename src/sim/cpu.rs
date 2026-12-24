@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use super::body::Body;
 use super::params::{Integrator, SimParams};
-use super::stepper::{Action, Phase, Plan, Stepper};
+use super::stepper::{Action, Phase, Plan, Stepper, Work};
 
 /// Below this many target bodies the thread-pool overhead outweighs the parallel speed-up.
 const PAR_THRESHOLD: usize = 96;
@@ -102,6 +102,8 @@ pub struct CpuEngine {
     rate: f64,
     /// Trail points recorded between frames (small systems only, see [`Tracer`]).
     tracer: Option<Tracer>,
+    /// Sizes of the steps taken since the last [`Self::take_steps`], when logging.
+    step_log: Option<Vec<f64>>,
 }
 
 /// Records trail points between frames, so that a close encounter that happens within one
@@ -136,6 +138,7 @@ impl CpuEngine {
             step_dt: 0.0,
             rate: 5e8,
             tracer: None,
+            step_log: None,
         }
     }
 
@@ -206,7 +209,7 @@ impl CpuEngine {
     }
 
     /// Step size for the next step: `p.dt`, or the adaptive step (see [`SimParams::adaptive_eta`]).
-    fn next_dt(&self, p: &SimParams) -> f64 {
+    pub(crate) fn next_dt(&self, p: &SimParams) -> f64 {
         let Some(eta) = p.adaptive_eta else {
             return p.dt;
         };
@@ -260,6 +263,7 @@ impl CpuEngine {
                 let h = self.next_dt(p);
                 self.rk4(p, h);
                 self.trace(false);
+                self.step_log.iter_mut().for_each(|l| l.push(h));
                 steps += 1;
                 elapsed += h;
                 cost += per_step;
@@ -270,19 +274,19 @@ impl CpuEngine {
             loop {
                 let want = u32::from(steps < max_steps && elapsed.abs() < max_time);
                 let plan = self.stepper.plan(
-                    n as u32,
+                    Work::direct(n as u32, GRANULE, OVERHEAD),
                     subs.len(),
                     self.needs_init,
                     want,
                     budget - cost,
-                    GRANULE,
-                    OVERHEAD,
                 );
                 if plan.actions.is_empty() {
                     break;
                 }
-                elapsed += self.execute(p, subs, &plan);
+                let h = self.execute(p, subs, &plan);
+                elapsed += h;
                 if plan.steps > 0 {
+                    self.step_log.iter_mut().for_each(|l| l.push(h));
                     self.trace(false);
                 }
                 steps += plan.steps;
@@ -300,6 +304,19 @@ impl CpuEngine {
             self.trace(true);
         }
         (steps, elapsed)
+    }
+
+    /// Log the size of every step, for copies that must take the same ones.
+    pub fn log_steps(&mut self, on: bool) {
+        self.step_log = on.then(Vec::new);
+    }
+
+    /// Step sizes logged since the last call.
+    pub fn take_steps(&mut self) -> Vec<f64> {
+        self.step_log
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Record trail points between frames (see [`Tracer`]).

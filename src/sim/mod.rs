@@ -3,21 +3,26 @@
 pub mod body;
 pub mod cpu;
 pub mod diagnostics;
+pub mod ensemble;
 pub mod gpu;
 pub mod gpu_bodies;
 pub mod kepler;
 pub mod params;
 pub mod presets;
 pub mod stepper;
+pub mod tree;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eframe::wgpu;
 use glam::DVec3;
+use rayon::prelude::*;
 
 pub use body::Body;
 pub use diagnostics::{Diagnostics, Sample};
-pub use params::{BackendKind, Integrator, SimParams};
+pub use ensemble::{ChaosOptions, Ensemble};
+pub use params::{BackendKind, Integrator, SimParams, Solver};
 
 use cpu::{ADAPTIVE_MAX_BODIES, CpuEngine, RK4_MAX_BODIES};
 
@@ -62,13 +67,24 @@ enum Engine {
     Gpu(GpuEngine),
 }
 
+/// Simulations start far apart, so versions of different ones never match.
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(0);
+
 pub struct Simulation {
     device: wgpu::Device,
     queue: wgpu::Queue,
     params: SimParams,
     /// Exact on the CPU backend; the latest read-back (plus optimistic edits) on the GPU one.
     bodies: Vec<Body>,
+    /// Number of live bodies.
+    alive: usize,
+    /// Bodies with a drawn radius (the others are points).
+    sized: Vec<usize>,
+    /// Changes whenever anything the renderer draws may have moved or changed.
+    version: u64,
     engine: Engine,
+    /// Chaos view: perturbed copies that follow the CPU engine.
+    ensemble: Option<Ensemble>,
     time: f64,
     steps: u64,
     /// Bumped by every energy-changing edit; read-backs requested before it are dropped.
@@ -104,8 +120,14 @@ impl Simulation {
             queue: queue.clone(),
             params,
             readback_every: Self::default_readback_every(bodies.len()),
+            alive: bodies.iter().filter(|b| b.alive).count(),
+            sized: (0..bodies.len())
+                .filter(|&i| bodies[i].radius > 0.0)
+                .collect(),
+            version: NEXT_VERSION.fetch_add(1 << 40, Ordering::Relaxed),
             bodies,
             engine,
+            ensemble: None,
             time: 0.0,
             steps: 0,
             edit_tag: 0,
@@ -178,12 +200,81 @@ impl Simulation {
         }
     }
 
+    /// Bodies to draw, and how many: the system itself, followed by the copies of the chaos
+    /// view when it is on.
+    pub fn scene(&self) -> (&GpuBodies, u32) {
+        match &self.ensemble {
+            Some(e) => (e.gpu_bodies(), e.count() as u32),
+            None => (self.gpu_bodies(), self.len() as u32),
+        }
+    }
+
+    pub fn ensemble(&self) -> Option<&Ensemble> {
+        self.ensemble.as_ref()
+    }
+
+    /// Why the chaos view can't run on this system, if so.
+    pub fn chaos_blocker(&self) -> Option<&'static str> {
+        if self.backend() == BackendKind::Gpu {
+            Some("Needs the CPU backend (exact f64 arithmetic)")
+        } else if self.len() > ensemble::CHAOS_MAX_BODIES {
+            Some("Only for systems of up to 16 bodies")
+        } else {
+            None
+        }
+    }
+
+    /// Start (or restart) the chaos view from the current state, or stop it.
+    pub fn set_chaos(&mut self, options: Option<ChaosOptions>) {
+        let options = options.filter(|_| self.chaos_blocker().is_none());
+        let (time, bodies) = (self.time, &self.bodies);
+        self.ensemble =
+            options.and_then(|o| Ensemble::new(&self.device, &self.queue, bodies, o, time));
+        if let Engine::Cpu { engine, .. } = &mut self.engine {
+            engine.log_steps(self.ensemble.is_some());
+        }
+        self.version += 1;
+    }
+
+    /// Switch the copies' colouring without restarting them.
+    pub fn set_chaos_rainbow(&mut self, rainbow: bool) {
+        if let Some(e) = &mut self.ensemble {
+            e.set_rainbow(&self.queue, &self.bodies, rainbow);
+            self.version += 1;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.bodies.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.bodies.is_empty()
+    }
+
+    /// Number of bodies that haven't been removed.
+    pub fn alive(&self) -> usize {
+        self.alive
+    }
+
+    /// Indices of the bodies with a drawn radius.
+    pub fn sized(&self) -> &[usize] {
+        &self.sized
+    }
+
+    /// Identifies what [`Self::gpu_bodies`] holds: same version, same picture.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Pair interactions per force pass, or `None` with Barnes–Hut, where it varies.
+    pub fn pairs(&self) -> Option<f64> {
+        let n = self.len() as f64;
+        match &self.engine {
+            Engine::Gpu(_) if self.params.solver == Solver::BarnesHut => None,
+            Engine::Gpu(g) => Some(n * g.sources() as f64),
+            Engine::Cpu { .. } => Some(n * n),
+        }
     }
 
     // ------------------------------------------------------------------- control
@@ -197,15 +288,17 @@ impl Simulation {
         if self.bodies.len() > ADAPTIVE_MAX_BODIES {
             p.adaptive_eta = None;
         }
-        if p.integrator != self.params.integrator {
-            // A step in progress was built from the old integrator's sub-steps: restart cleanly.
+        if p.integrator != self.params.integrator || p.solver != self.params.solver {
+            // A step in progress was built from the old integrator's sub-steps and sliced for
+            // the old solver: restart cleanly.
             match &mut self.engine {
                 Engine::Cpu { engine, .. } => engine.reset_step(),
                 Engine::Gpu(g) => g.reset_step(),
             }
             self.new_epoch();
         }
-        if p.g != self.params.g || p.softening != self.params.softening {
+        let tree_changed = p.solver == Solver::BarnesHut && p.theta != self.params.theta;
+        if p.g != self.params.g || p.softening != self.params.softening || tree_changed {
             match &mut self.engine {
                 Engine::Cpu { engine, .. } => engine.invalidate(),
                 Engine::Gpu(g) => g.invalidate(),
@@ -227,7 +320,9 @@ impl Simulation {
             return;
         }
         self.sync();
+        self.set_chaos(None);
         self.engine = Self::build_engine(&self.device, &self.queue, &self.bodies, kind);
+        self.version += 1;
         if kind == BackendKind::Gpu {
             self.params.integrator = self.params.integrator.for_gpu();
         }
@@ -242,8 +337,8 @@ impl Simulation {
                 edit: self.edit_tag,
                 time: self.time,
             };
-            let (snap, steps) = g.read_blocking(&self.params, tag);
-            self.time += self.params.dt * steps as f64;
+            let (snap, (steps, elapsed)) = g.read_blocking(&self.params, tag);
+            self.time += elapsed;
             self.steps += steps as u64;
             self.ingest(snap);
         }
@@ -251,6 +346,7 @@ impl Simulation {
 
     pub fn apply(&mut self, edit: Edit) {
         let energy = edit.changes_energy();
+        self.version += 1;
         let queue = &self.queue;
         match edit {
             Edit::Mass(i, m) => {
@@ -284,6 +380,7 @@ impl Simulation {
                 }
             }
             Edit::Remove(i) => {
+                self.alive -= usize::from(self.bodies[i].alive);
                 self.bodies[i].alive = false;
                 match &mut self.engine {
                     Engine::Cpu { engine, .. } => engine.remove(i),
@@ -304,6 +401,10 @@ impl Simulation {
                     }
                     Engine::Gpu(g) => g.add(&b),
                 }
+                self.alive += usize::from(b.alive);
+                if b.radius > 0.0 {
+                    self.sized.push(self.bodies.len());
+                }
                 self.bodies.push(b);
                 // set_params enforces the RK4 and adaptive-step size limits.
                 let limited = (self.params.integrator == Integrator::Rk4
@@ -317,11 +418,23 @@ impl Simulation {
             Edit::Name(i, name) => self.bodies[i].name = name,
             Edit::Radius(i, r) => {
                 self.bodies[i].radius = r.max(0.0);
+                self.sized.retain(|&k| k != i);
+                if r > 0.0 {
+                    self.sized.push(i);
+                }
                 self.gpu_bodies().write_style(queue, i, &self.bodies[i]);
             }
             Edit::Color(i, c) => {
                 self.bodies[i].color = c;
                 self.gpu_bodies().write_style(queue, i, &self.bodies[i]);
+            }
+        }
+        if let Some(e) = &self.ensemble {
+            if energy {
+                // The copies no longer match the original: start over from here.
+                self.set_chaos(Some(*e.options()));
+            } else {
+                e.restyle(&self.queue, &self.bodies);
             }
         }
         if energy {
@@ -353,6 +466,10 @@ impl Simulation {
                 mirror_dirty,
             } => {
                 engine.set_trace_resolution(self.trail_resolution);
+                let max_steps = match (&self.ensemble, secs) {
+                    (Some(e), Some(secs)) => max_steps.min(e.affordable_steps(secs)),
+                    _ => max_steps,
+                };
                 let was_mid_step = !engine.at_boundary();
                 let budget = secs.map_or(f64::INFINITY, |s| engine.rate() * s);
                 let (done, elapsed) = engine.advance(&p, max_steps, budget, max_time);
@@ -370,8 +487,18 @@ impl Simulation {
                     *mirror_dirty = true;
                 }
                 if *mirror_dirty {
+                    self.version += 1;
                     mirror.upload_state(&self.queue, &self.bodies);
                     *mirror_dirty = false;
+                }
+                if let Some(e) = &mut self.ensemble {
+                    e.follow(
+                        &self.queue,
+                        &p,
+                        &engine.take_steps(),
+                        &self.bodies,
+                        self.time,
+                    );
                 }
                 if done > 0 || self.diag_due {
                     // Only measure when the potential comes for free (or the system is tiny).
@@ -403,10 +530,14 @@ impl Simulation {
                 } else {
                     max_steps
                 };
-                let done = g.advance(&p, max_steps, budget, readback);
-                self.time += p.dt * done as f64;
+                let idle = !g.reading_back();
+                let (done, elapsed) = g.advance(&p, max_steps, budget, readback);
+                self.version += u64::from(g.take_moved());
+                self.time += elapsed;
                 self.steps += done as u64;
-                if readback.is_some() {
+                // Keep asking until a copy was really taken: large steps span many frames, and
+                // most frames have no step boundary to take it at.
+                if idle && g.reading_back() {
                     self.last_readback_frame = self.frame;
                 }
                 if let Some(snap) = g.poll() {
@@ -440,17 +571,33 @@ impl Simulation {
         }
     }
 
+    /// Barnes–Hut interaction lists of the last batch of groups: (cells, leaves) per group.
+    /// Blocking; for tuning and tests.
+    pub fn tree_lists(&self) -> Vec<[u32; 2]> {
+        match &self.engine {
+            Engine::Gpu(g) => g.tree().map_or(vec![], |t| t.list_lengths(&self.queue)),
+            Engine::Cpu { .. } => vec![],
+        }
+    }
+
     fn ingest(&mut self, s: GpuSnapshot) {
         if s.tag.edit != self.edit_tag {
             return; // an edit happened after this copy was taken; `bodies` is already newer
         }
         let to_d = |a: &[f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
-        for (b, (p, v)) in self.bodies.iter_mut().zip(s.pos.iter().zip(&s.vel)) {
-            b.pos = to_d(p);
-            b.vel = to_d(v);
+        self.bodies
+            .par_iter_mut()
+            .zip(s.pos.par_iter().zip(&s.vel))
+            .with_min_len(4096)
+            .for_each(|(b, (p, v))| {
+                b.pos = to_d(p);
+                b.vel = to_d(v);
+            });
+        if let Engine::Gpu(g) = &mut self.engine {
+            g.set_frame(&self.bodies);
         }
         if s.pos.len() == self.bodies.len() {
-            let potential: Vec<f64> = s.acc.iter().map(|a| a[3] as f64).collect();
+            let potential: Vec<f64> = s.acc.par_iter().map(|a| a[3] as f64).collect();
             self.diagnostics
                 .record(diagnostics::measure(s.tag.time, &self.bodies, &potential));
             self.diag_due = false;

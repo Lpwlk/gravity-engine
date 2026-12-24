@@ -8,7 +8,7 @@ use gravity_engine::sim::presets::Preset;
 fn usage() -> String {
     let names: Vec<String> = Preset::ALL.iter().map(|p| p.cli_name()).collect();
     format!(
-        "usage: gravity-engine [--preset NAME] [-n BODIES] [--seed SEED]\n       \
+        "usage: gravity-engine [--preset NAME] [-n BODIES] [--seed SEED] [--chaos COPIES]\n       \
          gravity-engine --bench\n\npresets: {}",
         names.join(", ")
     )
@@ -19,6 +19,7 @@ fn parse_args() -> Result<Option<LaunchOptions>, String> {
         preset: Preset::GalaxyCollision,
         n: None,
         seed: 1,
+        chaos: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -31,6 +32,10 @@ fn parse_args() -> Result<Option<LaunchOptions>, String> {
             }
             "-n" => launch.n = Some(value()?.parse().map_err(|e| format!("-n: {e}"))?),
             "--seed" => launch.seed = value()?.parse().map_err(|e| format!("--seed: {e}"))?,
+            "--chaos" => {
+                let copies: usize = value()?.parse().map_err(|e| format!("--chaos: {e}"))?;
+                launch.chaos = Some(copies.clamp(8, 1000));
+            }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unexpected argument {other:?}")),
         }

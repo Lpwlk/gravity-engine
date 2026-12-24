@@ -1,19 +1,19 @@
 //! Render a scenario off-screen to a PNG, without a window.
 //!
-//! cargo run --release --example snapshot -- <preset> <frames> <out.png> [bodies]
+//! cargo run --release --example snapshot -- <preset> <frames> <out.png> [bodies] [knob] [chaos copies]
 //!
 //! Runs `frames` frames at the preset's steps-per-frame (recording trails), then saves the view.
 
 use eframe::{egui_wgpu, wgpu};
 use gravity_engine::headless;
 use gravity_engine::render::{Camera, Frame, SceneRenderer, ViewSettings};
-use gravity_engine::sim::Simulation;
 use gravity_engine::sim::presets::Preset;
+use gravity_engine::sim::{ChaosOptions, Simulation};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [preset, frames, out, rest @ ..] = args.as_slice() else {
-        eprintln!("usage: snapshot <preset> <frames> <out.png> [bodies]");
+        eprintln!("usage: snapshot <preset> <frames> <out.png> [bodies] [knob] [chaos copies]");
         std::process::exit(2);
     };
     let preset = Preset::from_name(preset).expect("unknown preset");
@@ -24,13 +24,20 @@ fn main() {
         .or(preset.n_range().map(|r| r.2))
         .unwrap_or(0);
 
+    let knob = rest
+        .get(1)
+        .map(|s| s.parse().expect("knob"))
+        .or(preset.knob().map(|k| k.default))
+        .unwrap_or(0.0);
+    let chaos: Option<usize> = rest.get(2).map(|s| s.parse().expect("copies"));
     let (device, queue, _) = headless::device().expect("no GPU adapter");
-    let scenario = preset.build(n, 1);
+    let scenario = preset.build_with(n, 1, knob);
     let v = &scenario.view;
     let camera = Camera {
         distance: v.distance,
         pitch: v.pitch,
         follow: v.follow,
+        corotate: v.corotate,
         ..Camera::default()
     };
     let settings = ViewSettings {
@@ -39,6 +46,8 @@ fn main() {
         glow: v.glow,
         trails: v.trails,
         trail_len: v.trail_len,
+        trail_alpha: v.trail_alpha,
+        trail_ref: v.trail_ref,
         grid: v.grid,
         color_by_speed: v.color_by_speed,
         speed_scale: v.speed_scale,
@@ -56,6 +65,11 @@ fn main() {
         scenario.backend,
     );
     sim.trail_resolution = trail_resolution;
+    sim.set_chaos(chaos.map(|copies| ChaosOptions {
+        copies,
+        amplitude: 1e-3,
+        ..Default::default()
+    }));
     let mut egui_renderer =
         egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8Unorm, Default::default());
     let mut renderer = SceneRenderer::new(&device, &queue);
@@ -70,14 +84,16 @@ fn main() {
         renderer.render(
             &mut egui_renderer,
             Frame {
-                bodies: sim.gpu_bodies(),
-                count: sim.len() as u32,
+                bodies: sim.scene().0,
+                count: sim.scene().1,
                 camera: &camera,
                 settings: &settings,
-                selected: Some(0),
+                selected: None,
                 record_trail: f > 0,
-                trail_points: trail_points.as_deref(),
+                trail_points: trail_points.as_deref().filter(|_| chaos.is_none()),
                 size_px: size,
+                sized: sim.sized(),
+                version: sim.version(),
             },
         );
     }

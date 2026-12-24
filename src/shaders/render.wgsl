@@ -22,7 +22,11 @@ struct View {
     grid_alpha: f32,
     count: u32,
     glow: f32,
-    _pad: f32,
+    corotate: i32,          // turn the view with this body, or -1 …
+    corotate_about: i32,    // … as it orbits this one
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> V: View;
@@ -31,12 +35,23 @@ struct View {
 @group(0) @binding(3) var<storage, read> style: array<vec4<f32>>;  // rgb, radius
 @group(0) @binding(4) var<storage, read> trails: array<vec4<f32>>; // xyz, valid
 
-fn camera_origin() -> vec3<f32> {
-    var o = V.offset.xyz;
-    if V.follow >= 0 {
-        o += pos[u32(V.follow)].xyz;
+/// Direction of the view's X axis in world space.
+fn frame_axis() -> vec2<f32> {
+    if V.corotate < 0 {
+        return vec2<f32>(1.0, 0.0);
     }
-    return o;
+    let d = pos[u32(V.corotate)].xy - pos[u32(V.corotate_about)].xy;
+    return select(vec2<f32>(1.0, 0.0), normalize(d), dot(d, d) > 0.0);
+}
+
+/// World position → position relative to the camera target, in the view's frame.
+fn to_view(p: vec3<f32>) -> vec3<f32> {
+    var d = p;
+    if V.follow >= 0 {
+        d -= pos[u32(V.follow)].xyz;
+    }
+    let u = frame_axis();
+    return vec3<f32>(d.x * u.x + d.y * u.y, d.y * u.x - d.x * u.y, d.z) - V.offset.xyz;
 }
 
 // Clip-space position that is always discarded (beyond the far plane).
@@ -67,7 +82,7 @@ fn vs_body(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     if v.w == 0.0 {
         return out;
     }
-    let c = V.view_proj * vec4<f32>(pos[ii].xyz - camera_origin(), 1.0);
+    let c = V.view_proj * vec4<f32>(to_view(pos[ii].xyz), 1.0);
     if c.w <= 0.0 {
         return out;
     }
@@ -138,12 +153,35 @@ fn vs_trail(@builtin(vertex_index) vi: u32) -> LineOut {
         return out; // both ends culled: the whole segment disappears
     }
     var p = trails[base + (V.trail_head + V.trail_len - k) % V.trail_len].xyz;
+    // Trails are stored in the view's (possibly turning) axes.
+    let u = frame_axis();
+    p = vec3<f32>(p.x * u.x - p.y * u.y, p.y * u.x + p.x * u.y, p.z);
     if V.trail_ref >= 0 {
         p += pos[u32(V.trail_ref)].xyz;
     }
-    out.clip = V.view_proj * vec4<f32>(p - camera_origin(), 1.0);
+    out.clip = V.view_proj * vec4<f32>(to_view(p), 1.0);
     let fade = 1.0 - f32(k) / f32(V.trail_len);
     out.color = style[body].rgb * V.trail_alpha * fade * fade;
+    return out;
+}
+
+// One pixel per body, as bright in total as its sprite (disk + halo) would be.
+@vertex
+fn vs_point(@builtin(vertex_index) i: u32) -> LineOut {
+    var out: LineOut;
+    out.clip = CULLED;
+    let v = vel[i];
+    if v.w == 0.0 {
+        return out;
+    }
+    out.clip = V.view_proj * vec4<f32>(to_view(pos[i].xyz), 1.0);
+    let core_px = 0.5 * V.point_px;
+    var color = style[i].rgb;
+    if V.color_mode == 1u {
+        color = speed_color(length(v.xyz));
+    }
+    let flux = 3.14 * core_px * core_px * (0.8 + V.glow);
+    out.color = color * V.brightness * min(1.0, core_px) * flux;
     return out;
 }
 
@@ -161,7 +199,11 @@ fn vs_grid(@builtin(vertex_index) vi: u32) -> LineOut {
     let line = vi / 2u;
     let along = f32(vi % 2u) * 2.0 - 1.0;
     let index = i32(line % lines) - i32(GRID_HALF);
-    let o = camera_origin();
+    // The grid is fixed in space, except in a turning view, where it turns along.
+    var o = V.offset.xyz;
+    if V.follow >= 0 && V.corotate < 0 {
+        o += pos[u32(V.follow)].xyz;
+    }
     let s = V.grid_spacing;
     let centre = floor(o.xy / s + 0.5) * s;
     let across = f32(index) * s;

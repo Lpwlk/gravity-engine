@@ -74,7 +74,9 @@ struct ViewUniform {
     grid_alpha: f32,
     count: u32,
     glow: f32,
-    _pad: f32,
+    corotate: i32,
+    corotate_about: i32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -84,6 +86,9 @@ struct RecordUniform {
     len: u32,
     bodies: u32,
     reference: i32,
+    corotate: i32,
+    about: i32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -96,6 +101,12 @@ struct ToneUniform {
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_TRAIL_SAMPLES: u32 = 4 << 20;
+/// Above this many bodies, those without a radius are drawn as single pixels: a million
+/// sprites would take the GPU longer than a frame.
+const POINTS_ABOVE: u32 = 100_000;
+/// Points look right only while sprites would be about as small, and need few exceptions.
+const POINTS_MAX_PX: f32 = 2.5;
+const POINTS_MAX_SPRITES: usize = 256;
 const GRID_VERTICES: u32 = 2 * 2 * (2 * 20 + 1);
 
 /// Per-body ring buffers of past positions, filled on the GPU.
@@ -105,6 +116,7 @@ struct Trails {
     bodies: u32,
     head: u32,
     reference: Option<usize>,
+    corotate: Option<(usize, usize)>,
     id: u64,
     needs_clear: bool,
 }
@@ -131,6 +143,10 @@ pub struct Frame<'a> {
     /// `(x, y, z, alive)` per body each). When set, they replace the per-frame GPU sample.
     pub trail_points: Option<&'a [Vec<[f32; 4]>]>,
     pub size_px: [u32; 2],
+    /// Bodies with a drawn radius: they stay sprites when the rest are drawn as points.
+    pub sized: &'a [usize],
+    /// Version of `bodies`: when it and the view are unchanged, the last image is reused.
+    pub version: u64,
 }
 
 pub struct SceneRenderer {
@@ -145,6 +161,9 @@ pub struct SceneRenderer {
     body_pipe: wgpu::RenderPipeline,
     trail_pipe: wgpu::RenderPipeline,
     grid_pipe: wgpu::RenderPipeline,
+    point_pipe: wgpu::RenderPipeline,
+    /// What the current image shows: body version, uniforms and grid visibility.
+    drawn: Option<(u64, Vec<u8>, bool)>,
     record_pipe: wgpu::ComputePipeline,
     tone_pipe: wgpu::RenderPipeline,
     /// Cached bind groups, keyed on the (body buffers, trail buffer) they reference.
@@ -288,6 +307,8 @@ impl SceneRenderer {
         let trail_pipe = scene_pipeline("vs_trail", "fs_line", wgpu::PrimitiveTopology::LineList);
         let grid_pipe = scene_pipeline("vs_grid", "fs_line", wgpu::PrimitiveTopology::LineList);
 
+        let point_pipe = scene_pipeline("vs_point", "fs_line", wgpu::PrimitiveTopology::PointList);
+
         let record_module =
             device.create_shader_module(wgpu::include_wgsl!("../shaders/trails.wgsl"));
         let record_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -333,6 +354,7 @@ impl SceneRenderer {
             bodies: 0,
             head: 0,
             reference: None,
+            corotate: None,
             id: 0,
             needs_clear: false,
         };
@@ -348,6 +370,8 @@ impl SceneRenderer {
             body_pipe,
             trail_pipe,
             grid_pipe,
+            point_pipe,
+            drawn: None,
             record_pipe,
             tone_pipe,
             scene_bg: None,
@@ -378,7 +402,12 @@ impl SceneRenderer {
     }
 
     /// Resize, re-target or clear the trail buffers to match the settings.
-    fn update_trails(&mut self, count: u32, s: &ViewSettings) {
+    fn update_trails(&mut self, count: u32, s: &ViewSettings, cam: &Camera) {
+        let corotate = cam
+            .corotate
+            .filter(|&(a, b)| (a as u32) < count && (b as u32) < count && a != b);
+        // In a turning view, only trails relative to the centre of the turn make sense.
+        let reference = corotate.map(|(_, about)| about).or(s.trail_ref);
         let len = s.trail_len.max(2);
         // Cap the ring buffers (64 MiB, ~4 M samples) so no setting combination can exhaust
         // GPU memory or stall the frame drawing billions of segments.
@@ -396,8 +425,9 @@ impl SceneRenderer {
             self.next_trail_id += 1;
             t.needs_clear = true;
         }
-        if s.trail_ref != t.reference {
-            t.reference = s.trail_ref;
+        if (reference, corotate) != (t.reference, t.corotate) {
+            t.reference = reference;
+            t.corotate = corotate;
             t.needs_clear = true;
         }
     }
@@ -455,6 +485,7 @@ impl SceneRenderer {
                     },
                 ],
             });
+            self.drawn = None;
             self.target = Some(Target {
                 size,
                 hdr_view,
@@ -475,7 +506,7 @@ impl SceneRenderer {
         let size = [f.size_px[0].max(1), f.size_px[1].max(1)];
         let s = f.settings;
         self.ensure_target(egui_renderer, size);
-        self.update_trails(f.count, s);
+        self.update_trails(f.count, s, f.camera);
         let key = (f.bodies.id, self.trails.id);
         if self.scene_bg.as_ref().is_none_or(|(k, _)| *k != key) {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -537,8 +568,10 @@ impl SceneRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("scene"),
             });
+        let mut trails_changed = false;
         let t = &mut self.trails;
         if t.needs_clear {
+            trails_changed = true;
             // Its own submission: queued buffer writes (the CPU trail points below) run before
             // the commands of the submission they precede, so a clear in `enc` would erase them.
             let mut clear = self.device.create_command_encoder(&Default::default());
@@ -554,6 +587,7 @@ impl SceneRenderer {
             let points = &points[points.len().saturating_sub(t.len as usize)..];
             let k = points.len() as u32;
             if k > 0 && t.bodies > 0 {
+                trails_changed = true;
                 let first = (t.head + 1) % t.len;
                 for b in 0..t.bodies as usize {
                     let run: Vec<[f32; 4]> = points
@@ -564,6 +598,13 @@ impl SceneRenderer {
                                 p[0] -= r[0];
                                 p[1] -= r[1];
                                 p[2] -= r[2];
+                            }
+                            if let Some((a, b)) =
+                                t.corotate.and_then(|(a, b)| Some((pt.get(a)?, pt.get(b)?)))
+                            {
+                                let u = glam::Vec2::new(a[0] - b[0], a[1] - b[1])
+                                    .normalize_or(glam::Vec2::X);
+                                (p[0], p[1]) = (p[0] * u.x + p[1] * u.y, p[1] * u.x - p[0] * u.y);
                             }
                             p
                         })
@@ -587,12 +628,16 @@ impl SceneRenderer {
                 t.head = (t.head + k) % t.len;
             }
         } else if f.record_trail && t.bodies > 0 {
+            trails_changed = true;
             t.head = (t.head + 1) % t.len;
             let rec = RecordUniform {
                 head: t.head,
                 len: t.len,
                 bodies: t.bodies,
                 reference: reference.map_or(-1, |r| r as i32),
+                corotate: t.corotate.map_or(-1, |c| c.0 as i32),
+                about: t.corotate.map_or(-1, |c| c.1 as i32),
+                _pad: [0; 2],
             };
             self.queue
                 .write_buffer(&self.record_buf, 0, bytemuck::bytes_of(&rec));
@@ -627,8 +672,16 @@ impl SceneRenderer {
             grid_alpha: s.grid_alpha,
             count: f.count,
             glow: s.glow,
-            _pad: 0.0,
+            corotate: t.corotate.map_or(-1, |c| c.0 as i32),
+            corotate_about: t.corotate.map_or(-1, |c| c.1 as i32),
+            _pad: [0; 3],
         };
+        let target = self.target.as_ref().expect("created above");
+        let shown = (f.version, bytemuck::bytes_of(&view).to_vec(), s.grid);
+        if !trails_changed && self.drawn.as_ref() == Some(&shown) {
+            return target.texture_id; // nothing moved: leave the GPU to the physics
+        }
+        self.drawn = Some(shown);
         self.queue
             .write_buffer(&self.view_buf, 0, bytemuck::bytes_of(&view));
         self.queue.write_buffer(
@@ -641,7 +694,9 @@ impl SceneRenderer {
         );
         let (trail_bodies, trail_len) = (t.bodies, t.len);
 
-        let target = self.target.as_ref().expect("created above");
+        let as_points = f.count > POINTS_ABOVE
+            && s.point_px <= POINTS_MAX_PX
+            && f.sized.len() <= POINTS_MAX_SPRITES;
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -668,7 +723,16 @@ impl SceneRenderer {
                 pass.set_pipeline(&self.trail_pipe);
                 pass.draw(0..2 * (trail_len - 1) * trail_bodies, 0..1);
             }
-            if f.count > 0 {
+            if as_points {
+                pass.set_pipeline(&self.point_pipe);
+                pass.draw(0..f.count, 0..1);
+                pass.set_pipeline(&self.body_pipe);
+                for i in f.sized.iter().copied().chain(f.selected) {
+                    if (i as u32) < f.count {
+                        pass.draw(0..6, i as u32..i as u32 + 1);
+                    }
+                }
+            } else if f.count > 0 {
                 pass.set_pipeline(&self.body_pipe);
                 pass.draw(0..6, 0..f.count);
             }

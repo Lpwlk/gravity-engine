@@ -10,9 +10,9 @@ use glam::DVec3;
 
 use crate::render::{Camera, Frame as RenderFrame, SceneRenderer, ViewSettings};
 use crate::sim::cpu::{ADAPTIVE_MAX_BODIES, RK4_MAX_BODIES};
-use crate::sim::kepler::circular_orbit;
+use crate::sim::kepler::{Osculating, circular_orbit, osculating};
 use crate::sim::presets::{Preset, Scenario};
-use crate::sim::{BackendKind, Body, Edit, Integrator, Simulation};
+use crate::sim::{BackendKind, Body, ChaosOptions, Edit, Integrator, Simulation, Solver};
 
 const MAX_STEPS_PER_FRAME: u32 = 5_000;
 /// Step cap when pacing by simulated time. Adaptive steps can need a thousand or more steps
@@ -23,11 +23,61 @@ const TIME_PACED_MAX_STEPS: u32 = 1_000_000;
 const DEFAULT_BUDGET_MS: f32 = 16.0;
 /// Name labels are drawn next to bodies in systems up to this size.
 const LABEL_LIMIT: usize = 48;
+const ORBIT_E: Color32 = Color32::from_rgb(255, 180, 80);
+const ORBIT_I: Color32 = Color32::from_rgb(110, 200, 255);
 
 pub struct LaunchOptions {
     pub preset: Preset,
     pub n: Option<usize>,
     pub seed: u64,
+    /// Start with the chaos view on, with this many copies.
+    pub chaos: Option<usize>,
+}
+
+/// Plot shown in the bottom panel.
+#[derive(Clone, Copy, PartialEq)]
+enum PlotTab {
+    Energy,
+    Divergence,
+    Orbit,
+}
+
+/// Eccentricity and inclination of the selected body's orbit over time.
+#[derive(Default)]
+struct OrbitHistory {
+    /// (body, its primary); a change starts a new history.
+    pair: Option<(usize, usize)>,
+    /// (time, e, i in degrees)
+    points: Vec<(f64, f64, f64)>,
+    stride: u32,
+    skipped: u32,
+}
+
+impl OrbitHistory {
+    fn record(&mut self, pair: (usize, usize), t: f64, o: &Osculating) {
+        if self.pair != Some(pair) {
+            *self = Self {
+                pair: Some(pair),
+                stride: 1,
+                ..Default::default()
+            };
+        }
+        self.skipped += 1;
+        if self.skipped < self.stride {
+            return;
+        }
+        self.skipped = 0;
+        if self.points.len() >= 6_000 {
+            // Full: keep every other point, and record half as often from now on.
+            let mut k = 0;
+            self.points.retain(|_| {
+                k += 1;
+                k % 2 == 1
+            });
+            self.stride *= 2;
+        }
+        self.points.push((t, o.e, o.inc.to_degrees()));
+    }
 }
 
 pub struct GravityApp {
@@ -43,6 +93,8 @@ pub struct GravityApp {
     /// Value of the preset's knob (see [`Preset::knob`]).
     preset_knob: f64,
     seed: u64,
+    /// What is running: preset, N, seed and knob. Reset reloads this, not the current selection.
+    loaded: (Preset, usize, u64, f64),
     scenario_name: String,
     time_unit: &'static str,
 
@@ -74,6 +126,10 @@ pub struct GravityApp {
     satellite_distance: f64,
     satellite_mass: f64,
     plot_log: bool,
+    plot_tab: PlotTab,
+    chaos_on: bool,
+    chaos: ChaosOptions,
+    orbit: OrbitHistory,
 }
 
 impl GravityApp {
@@ -102,6 +158,12 @@ impl GravityApp {
             preset_n: n,
             preset_knob: launch.preset.knob().map_or(0.0, |k| k.default),
             seed: launch.seed,
+            loaded: (
+                launch.preset,
+                n,
+                launch.seed,
+                launch.preset.knob().map_or(0.0, |k| k.default),
+            ),
             scenario_name: String::new(),
             time_unit: "",
             running: true,
@@ -122,6 +184,13 @@ impl GravityApp {
             satellite_distance: 0.05,
             satellite_mass: 0.0,
             plot_log: true,
+            plot_tab: PlotTab::Energy,
+            chaos_on: launch.chaos.is_some(),
+            chaos: ChaosOptions {
+                copies: launch.chaos.unwrap_or(ChaosOptions::default().copies),
+                ..Default::default()
+            },
+            orbit: OrbitHistory::default(),
         };
         app.load(scenario);
         app
@@ -133,6 +202,7 @@ impl GravityApp {
             distance: v.distance,
             pitch: v.pitch,
             follow: v.follow,
+            corotate: v.corotate,
             ..Camera::default()
         };
         self.view = ViewSettings {
@@ -141,6 +211,8 @@ impl GravityApp {
             glow: v.glow,
             trails: v.trails,
             trail_len: v.trail_len,
+            trail_alpha: v.trail_alpha,
+            trail_ref: v.trail_ref,
             grid: v.grid,
             color_by_speed: v.color_by_speed,
             speed_scale: v.speed_scale,
@@ -153,7 +225,14 @@ impl GravityApp {
         self.sim = Simulation::new(&self.device, &self.queue, s.bodies, s.params, s.backend);
         self.scenario_name = s.name;
         self.time_unit = s.time_unit;
-        self.selected = None;
+        self.selected = v.selected;
+        self.plot_tab = match v.selected {
+            _ if self.chaos_on => PlotTab::Divergence,
+            Some(_) => PlotTab::Orbit,
+            None => PlotTab::Energy,
+        };
+        self.orbit = OrbitHistory::default();
+        self.restart_chaos();
         self.pending_steps = 0;
         self.steps_per_sec = 0.0;
         self.rate_window = (0, 0.0);
@@ -161,17 +240,61 @@ impl GravityApp {
         self.renderer.clear_trails();
     }
 
+    /// Start the chaos view from the current state if it is switched on (and possible).
+    fn restart_chaos(&mut self) {
+        self.sim.set_chaos(self.chaos_on.then_some(self.chaos));
+        self.renderer.clear_trails();
+    }
+
+    /// Body that orbits are measured around: the trails' or camera's reference if there is one,
+    /// else the first body (the Sun, the planet…).
+    fn primary_of(&self, i: usize) -> Option<usize> {
+        let r = self
+            .view
+            .trail_ref
+            .or(self.camera.follow)
+            .filter(|&r| r != i);
+        let r = r.or((i != 0).then_some(0))?;
+        let (b, p) = (self.sim.bodies().get(i)?, self.sim.bodies().get(r)?);
+        (b.alive && p.alive && p.mass > b.mass).then_some(r)
+    }
+
+    fn orbit_of(&self, i: usize) -> Option<(usize, Osculating)> {
+        let r = self.primary_of(i)?;
+        let (b, p) = (&self.sim.bodies()[i], &self.sim.bodies()[r]);
+        let mu = self.sim.params().g * (b.mass + p.mass);
+        Some((r, osculating(b.pos - p.pos, b.vel - p.vel, mu)?))
+    }
+
+    /// Load the scenario selected in the panel.
+    fn load_selected(&mut self) {
+        self.loaded = (self.preset, self.preset_n, self.seed, self.preset_knob);
+        self.reload();
+    }
+
+    /// Restart the running scenario.
     fn reload(&mut self) {
-        self.load(
-            self.preset
-                .build_with(self.preset_n, self.seed, self.preset_knob),
-        );
+        let (preset, n, seed, knob) = self.loaded;
+        self.load(preset.build_with(n, seed, knob));
     }
 
     fn apply(&mut self, edit: Edit) {
+        if let Edit::Remove(i) = edit {
+            // Don't stay locked on a body that is gone.
+            if self.camera.follow == Some(i) {
+                self.camera.set_follow(None, self.sim.bodies());
+            }
+            if self.view.trail_ref == Some(i) {
+                self.view.trail_ref = None;
+            }
+            if self.camera.corotate.is_some_and(|(a, b)| a == i || b == i) {
+                self.camera.set_corotate(None, self.sim.bodies());
+            }
+        }
         let teleport = matches!(edit, Edit::Position(..));
+        let restarts = self.sim.ensemble().is_some();
         self.sim.apply(edit);
-        if teleport {
+        if teleport || (restarts && self.sim.ensemble().is_some_and(|e| e.history.is_empty())) {
             self.renderer.clear_trails();
         }
     }
@@ -257,18 +380,29 @@ impl GravityApp {
             let fps = 1.0 / self.frame_time.max(1e-4);
             mono(ui, format!("{fps:>3.0} fps"));
             if self.running && self.steps_per_sec > 0.0 {
-                let n = self.sim.len() as f64;
                 let evals = self.sim.params().integrator.force_evals() as f64;
-                let rate = n * n * evals * self.steps_per_sec;
+                let per_sec = evals * self.steps_per_sec;
+                let (rate, unit, hint) = match self.sim.pairs() {
+                    Some(pairs) => (
+                        pairs * per_sec,
+                        "interactions/s",
+                        "Pairwise force evaluations per second.",
+                    ),
+                    None => (
+                        self.sim.len() as f64 * per_sec,
+                        "body forces/s",
+                        "Bodies whose total force is computed per second, with Barnes–Hut.",
+                    ),
+                };
                 let speed = if self.steps_per_sec >= 1.0 {
                     format!("{} steps/s", si(self.steps_per_sec))
                 } else {
-                    format!("{:>6.1} s/step", 1.0 / self.steps_per_sec)
+                    format!("{} s/step", si(1.0 / self.steps_per_sec))
                 };
-                mono(ui, format!("{speed:>15} · {} interactions/s", si(rate))).on_hover_text(
-                    "Pairwise force evaluations per second (N² per force pass). Steps that \
-                     take longer than the physics budget are spread over several frames.",
-                );
+                mono(ui, format!("{speed:>16} · {} {unit}", si(rate))).on_hover_text(format!(
+                    "{hint} Steps that take longer than the physics budget are spread over \
+                     several frames."
+                ));
             }
         });
     }
@@ -303,25 +437,23 @@ impl GravityApp {
                     });
                 ui.label(RichText::new(self.preset.description()).small().weak());
                 if let Some((lo, hi, _)) = self.preset.n_range() {
-                    ui.add(
-                        egui::Slider::new(&mut self.preset_n, lo..=hi)
-                            .logarithmic(true)
-                            .text("bodies"),
-                    );
+                    slider(ui, &mut self.preset_n, lo..=hi, true, "bodies");
                     ui.horizontal(|ui| {
                         ui.label("seed");
-                        ui.add(egui::DragValue::new(&mut self.seed));
+                        num_box(ui, &mut self.seed, 0..=u64::MAX, 0.05, num);
                     });
                 }
                 if let Some(k) = self.preset.knob() {
-                    ui.add(
-                        egui::Slider::new(&mut self.preset_knob, k.min..=k.max)
-                            .logarithmic(k.logarithmic)
-                            .text(k.label),
+                    slider(
+                        ui,
+                        &mut self.preset_knob,
+                        k.min..=k.max,
+                        k.logarithmic,
+                        k.label,
                     );
                 }
                 if ui.button("Load scenario").clicked() {
-                    self.reload();
+                    self.load_selected();
                 }
             });
 
@@ -333,6 +465,7 @@ impl GravityApp {
             });
             if backend != self.sim.backend() {
                 self.sim.set_backend(backend);
+                self.restart_chaos();
             }
             let hint = match backend {
                 BackendKind::Cpu => "f64 direct summation (rayon). Exact state every frame; best for few bodies.",
@@ -340,7 +473,7 @@ impl GravityApp {
             };
             ui.label(RichText::new(hint).small().weak());
             if backend == BackendKind::Gpu {
-                ui.add(egui::Slider::new(&mut self.sim.readback_every, 1..=120).text("read-back every N frames"))
+                slider(ui, &mut self.sim.readback_every, 1..=120, false, "frames / read-back")
                     .on_hover_text("How often the inspector and diagnostics are refreshed from the GPU.");
             }
         });
@@ -365,8 +498,38 @@ impl GravityApp {
                         sci_drag(ui, &mut p.g);
                         ui.end_row();
                         ui.label("softening ε");
-                        sci_drag(ui, &mut p.softening);
+                        sci_drag_from(ui, &mut p.softening, 0.1 * self.camera.distance as f64);
                         p.softening = p.softening.max(0.0);
+                        ui.end_row();
+                        ui.label("forces");
+                        ui.horizontal(|ui| {
+                            let shown = if gpu { p.solver } else { Solver::Direct };
+                            ui.add_enabled_ui(gpu, |ui| {
+                                egui::ComboBox::from_id_salt("solver")
+                                    .selected_text(shown.label())
+                                    .show_ui(ui, |ui| {
+                                        for s in Solver::ALL {
+                                            ui.selectable_value(&mut p.solver, s, s.label());
+                                        }
+                                    })
+                                    .response
+                                    .on_disabled_hover_text("The CPU backend always sums directly")
+                                    .on_hover_text(
+                                        "Direct: every body feels every other, O(N²). Barnes–Hut: \
+                                         distant bodies are lumped together, O(N log N). Faster \
+                                         from about 8 000 bodies.",
+                                    );
+                            });
+                            if shown == Solver::BarnesHut {
+                                ui.label("θ");
+ num_box(ui, &mut p.theta, 0.2..=1.2, 0.005, num)
+                                    .on_hover_text(
+                                        "Opening angle: smaller is more accurate and slower. The \
+                                         typical force error is about 0.04 % at 0.5, 0.1 % at 0.7 \
+                                         and 0.3 % at 0.9.",
+                                    );
+                            }
+                        });
                         ui.end_row();
                         ui.label("time step");
                         ui.horizontal(|ui| {
@@ -387,7 +550,8 @@ impl GravityApp {
                                 p.adaptive_eta = adaptive.then_some(0.01);
                             }
                             if let Some(eta) = p.adaptive_eta.as_mut().filter(|_| !gpu) {
-                                ui.add(egui::DragValue::new(eta).range(1e-4..=0.2).speed(0.0005).prefix("η "));
+                                ui.label("η");
+ num_box(ui, eta, 1e-4..=0.2, 0.0005, num);
                             }
                         });
                         ui.end_row();
@@ -435,18 +599,9 @@ impl GravityApp {
                     });
                 }
                 if !self.pace_by_time {
-                    ui.add(
-                        egui::Slider::new(&mut self.steps_per_frame, 1..=MAX_STEPS_PER_FRAME)
-                            .logarithmic(true)
-                            .text("steps / frame"),
-                    );
+                    slider(ui, &mut self.steps_per_frame, 1..=MAX_STEPS_PER_FRAME, true, "steps / frame");
                 }
-                ui.add(
-                    egui::Slider::new(&mut self.budget_ms, 2.0..=100.0)
-                        .logarithmic(true)
-                        .suffix(" ms")
-                        .text("physics budget / frame"),
-                )
+                slider(ui, &mut self.budget_ms, 2.0..=100.0, true, "ms physics / frame")
                 .on_hover_text(
                     "Wall-clock time the physics may use per frame. Fewer steps run when they \
                      don't fit, and a step bigger than the budget is split across frames, so \
@@ -454,31 +609,23 @@ impl GravityApp {
                 );
             });
 
+        egui::CollapsingHeader::new("Chaos view")
+            .default_open(true)
+            .show(ui, |ui| self.chaos_controls(ui));
+
         egui::CollapsingHeader::new("View")
             .default_open(true)
             .show(ui, |ui| {
                 let v = &mut self.view;
-                ui.add(egui::Slider::new(&mut v.point_px, 0.5..=20.0).text("min size (px)"));
-                ui.add(
-                    egui::Slider::new(&mut v.brightness, 0.01..=10.0)
-                        .logarithmic(true)
-                        .text("brightness"),
-                );
-                ui.add(egui::Slider::new(&mut v.glow, 0.0..=4.0).text("glow"));
-                ui.add(
-                    egui::Slider::new(&mut v.exposure, 0.1..=10.0)
-                        .logarithmic(true)
-                        .text("exposure"),
-                );
+                slider(ui, &mut v.point_px, 0.5..=20.0, false, "min size (px)");
+                slider(ui, &mut v.brightness, 0.01..=10.0, true, "brightness");
+                slider(ui, &mut v.glow, 0.0..=4.0, false, "glow");
+                slider(ui, &mut v.exposure, 0.1..=10.0, true, "exposure");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut v.color_by_speed, "colour by speed");
                     if v.color_by_speed {
-                        ui.add(
-                            egui::DragValue::new(&mut v.speed_scale)
-                                .speed(0.01)
-                                .range(1e-6..=1e9)
-                                .prefix("max "),
-                        );
+                        ui.label("max");
+                        num_box(ui, &mut v.speed_scale, 1e-6..=1e9, 0.01, num);
                     }
                 });
                 ui.horizontal(|ui| {
@@ -490,20 +637,14 @@ impl GravityApp {
                 });
                 ui.checkbox(&mut v.trails, "trails (T)");
                 if v.trails {
-                    ui.add(
-                        egui::Slider::new(&mut v.trail_len, 16..=8192)
-                            .logarithmic(true)
-                            .text("length"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut v.trail_alpha, 0.05..=3.0)
-                            .logarithmic(true)
-                            .text("intensity"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut v.max_trail_bodies, 1..=16_384)
-                            .logarithmic(true)
-                            .text("traced bodies"),
+                    slider(ui, &mut v.trail_len, 16..=8192, true, "length");
+                    slider(ui, &mut v.trail_alpha, 0.05..=3.0, true, "intensity");
+                    slider(
+                        ui,
+                        &mut v.max_trail_bodies,
+                        1..=16_384,
+                        true,
+                        "traced bodies",
                     );
                     let bodies = self.sim.bodies();
                     let name = |r: Option<usize>| {
@@ -551,13 +692,32 @@ impl GravityApp {
                     self.camera = Camera { distance: d, ..Camera::default() };
                 }
             });
+            let pair = self
+                .selected
+                .and_then(|i| Some((i, self.primary_of(i)?)))
+                .or(self.camera.corotate);
+            let mut turning = self.camera.corotate.is_some();
+            let label = match pair.map(|(a, b)| (bodies.get(a), bodies.get(b))) {
+                Some((Some(a), Some(b))) => format!("turn with {} around {}", a.name, b.name),
+                _ => "turn with the selected body".into(),
+            };
+            let toggle = ui
+                .add_enabled(pair.is_some(), egui::Checkbox::new(&mut turning, label))
+                .on_hover_text(
+                    "Rotating frame: the selected body and its primary stand still, and trails show \
+                     motion relative to them.",
+                )
+                .on_disabled_hover_text("Select a body that orbits a heavier one");
+            if toggle.changed() {
+                self.camera.set_corotate(pair.filter(|_| turning), bodies);
+            }
             ui.label(RichText::new("Drag: orbit · right/⇧-drag: pan · scroll/pinch: zoom\nClick: select · double-click: follow · F: follow selected · Esc: release").small().weak());
         });
     }
 
     fn bodies_panel(&mut self, ui: &mut egui::Ui) {
         let bodies = self.sim.bodies();
-        let alive = bodies.iter().filter(|b| b.alive).count();
+        let alive = self.sim.alive();
         ui.heading(format!("Bodies · {alive} / {}", bodies.len()));
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("filter by name"));
         if !self.filter.is_empty()
@@ -644,7 +804,7 @@ impl GravityApp {
                 ui.end_row();
                 ui.label("mass");
                 let mut m = b.mass;
-                if sci_drag(ui, &mut m) {
+                if sci_drag_from(ui, &mut m, 1.0) {
                     edits.push(Edit::Mass(i, m.max(0.0)));
                 }
                 ui.end_row();
@@ -664,8 +824,8 @@ impl GravityApp {
                 ui.label(
                     RichText::new(format!(
                         "|r| = {}   |v| = {}",
-                        sci(b.pos.length(), 4),
-                        sci(b.vel.length(), 4)
+                        sci(b.pos.length()),
+                        sci(b.vel.length())
                     ))
                     .monospace()
                     .weak(),
@@ -673,7 +833,7 @@ impl GravityApp {
                 ui.end_row();
                 ui.label("radius");
                 let mut r = b.radius as f64;
-                if sci_drag(ui, &mut r) {
+                if sci_drag_from(ui, &mut r, 0.01 * self.camera.distance as f64) {
                     edits.push(Edit::Radius(i, r.max(0.0) as f32));
                 }
                 ui.end_row();
@@ -694,14 +854,37 @@ impl GravityApp {
             );
         }
 
+        if let Some((r, o)) = self.orbit_of(i) {
+            ui.add_space(4.0);
+            ui.label(format!("Orbit around {}", self.sim.bodies()[r].name));
+            let period = o.period.map_or("  unbound".into(), sci);
+            egui::Grid::new("orbit").num_columns(4).show(ui, |ui| {
+                for row in [
+                    [("a", sci(o.a)), ("e", fixed(o.e))],
+                    [
+                        ("period", period),
+                        ("incl.", format!("{}°", fixed(o.inc.to_degrees()))),
+                    ],
+                ] {
+                    for (k, v) in row {
+                        ui.label(k);
+                        ui.monospace(v);
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+
         ui.add_space(4.0);
         ui.label("Kick (Δv)");
         ui.horizontal(|ui| {
             for k in &mut self.kick {
-                ui.add(
-                    egui::DragValue::new(k)
-                        .speed(b.vel.length().max(1e-3) * 0.005)
-                        .max_decimals(6),
+                num_box(
+                    ui,
+                    k,
+                    f64::MIN..=f64::MAX,
+                    b.vel.length().max(1e-3) * 0.005,
+                    sci,
                 );
             }
             if ui.button("apply").clicked() {
@@ -754,7 +937,9 @@ impl GravityApp {
             .show(ui, |ui| {
                 egui::Grid::new("add").num_columns(2).show(ui, |ui| {
                     ui.label("mass");
-                    sci_drag(ui, &mut self.satellite_mass);
+                    let parent = self.selected.and_then(|i| self.sim.bodies().get(i));
+                    let scale = parent.map_or(1.0, |b| b.mass).max(1e-12);
+                    sci_drag_from(ui, &mut self.satellite_mass, 1e-3 * scale);
                     self.satellite_mass = self.satellite_mass.max(0.0);
                     ui.end_row();
                     ui.label("orbit radius");
@@ -800,10 +985,11 @@ impl GravityApp {
     }
 
     fn diagnostics_panel(&mut self, ui: &mut egui::Ui) {
+        let (mut log, mut tab) = (self.plot_log, self.plot_tab);
         let d = self.sim.diagnostics();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(270.0);
+                ui.set_width(330.0);
                 ui.strong("Conservation");
                 if let Some(s) = d.latest() {
                     egui::Grid::new("diag").num_columns(2).show(ui, |ui| {
@@ -812,23 +998,18 @@ impl GravityApp {
                             ui.monospace(v);
                             ui.end_row();
                         };
-                        row("E", sci(s.energy(), 9));
-                        row("ΔE/|E₀|", sci(s.de_rel, 3));
+                        row("E", sci(s.energy()));
+                        row("ΔE/|E₀|", sci(s.de_rel));
                         row(
                             "T / U",
-                            format!("{} / {}", sci(s.kinetic, 4), sci(s.potential, 4)),
+                            format!("{} / {}", sci(s.kinetic), sci(s.potential)),
                         );
-                        row("2T/|U|", format!("{:>10.4}", s.virial));
-                        row("|P|", sci(s.momentum.length(), 3));
-                        row("|L|", sci(s.angular_momentum.length(), 6));
+                        row("2T/|U|", fixed(s.virial));
+                        row("|P|", sci(s.momentum.length()));
+                        row("|L|", sci(s.angular_momentum.length()));
                         row(
                             "centre of mass",
-                            format!(
-                                "{}, {}, {}",
-                                sci(s.com.x, 2),
-                                sci(s.com.y, 2),
-                                sci(s.com.z, 2)
-                            ),
+                            format!("{} {} {}", sci(s.com.x), sci(s.com.y), sci(s.com.z)),
                         );
                     });
                     ui.label(
@@ -845,14 +1026,28 @@ impl GravityApp {
             });
             ui.separator();
             ui.vertical(|ui| {
+                let chaos = self.sim.ensemble().is_some();
+                let orbit = self.orbit.pair.is_some();
                 ui.horizontal(|ui| {
-                    ui.strong("Energy drift");
-                    ui.checkbox(&mut self.plot_log, "log₁₀|ΔE/E₀|");
+                    ui.selectable_value(&mut tab, PlotTab::Energy, "Energy drift");
+                    if chaos {
+                        ui.selectable_value(&mut tab, PlotTab::Divergence, "Divergence");
+                    }
+                    if orbit {
+                        ui.selectable_value(&mut tab, PlotTab::Orbit, "Orbit");
+                    }
+                });
+                match tab {
+                    PlotTab::Divergence if chaos => return self.divergence_plot(ui),
+                    PlotTab::Orbit if orbit => return self.orbit_plot(ui),
+                    _ => {}
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut log, "log₁₀|ΔE/E₀|");
                 });
                 let epoch = d.epoch;
                 let samples: Vec<_> = d.history.iter().filter(|s| s.epoch == epoch).collect();
                 let stride = (samples.len() / 3000).max(1);
-                let log = self.plot_log;
                 let points: Vec<[f64; 2]> = samples
                     .iter()
                     .step_by(stride)
@@ -872,6 +1067,134 @@ impl GravityApp {
                 });
             });
         });
+        (self.plot_log, self.plot_tab) = (log, tab);
+    }
+
+    fn chaos_controls(&mut self, ui: &mut egui::Ui) {
+        let blocker = self.sim.chaos_blocker();
+        let mut restart = ui
+            .add_enabled(
+                blocker.is_none(),
+                egui::Checkbox::new(&mut self.chaos_on, "run perturbed copies"),
+            )
+            .on_hover_text(
+                "Run many copies of the system next to it, each with one body moved by a tiny \
+                 amount. If the system is chaotic they fan out and lose all resemblance.",
+            )
+            .on_disabled_hover_text(blocker.unwrap_or_default())
+            .changed();
+        if restart && self.chaos_on {
+            self.plot_tab = PlotTab::Divergence;
+        }
+        if !self.chaos_on || blocker.is_some() {
+            if restart {
+                self.restart_chaos();
+            }
+            return;
+        }
+        // Restart when a slider is released, not at every value it passes.
+        let done = |r: egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
+        restart |= done(slider(ui, &mut self.chaos.copies, 8..=1000, true, "copies"));
+        restart |= done(
+            slider(ui, &mut self.chaos.amplitude, 1e-12..=0.1, true, "offset")
+                .on_hover_text("Largest initial offset, relative to the size of the system."),
+        );
+        if ui
+            .checkbox(&mut self.chaos.rainbow, "colour by offset")
+            .changed()
+        {
+            self.sim.set_chaos_rainbow(self.chaos.rainbow);
+        }
+        if ui
+            .button("Restart copies from here")
+            .on_hover_text("Bring all copies back to the current state, plus their offsets.")
+            .clicked()
+        {
+            restart = true;
+        }
+        if restart {
+            self.restart_chaos();
+        }
+        if let Some(e) = self.sim.ensemble() {
+            let unit = if self.time_unit.is_empty() {
+                ""
+            } else {
+                self.time_unit
+            };
+            let growth = e.lyapunov().filter(|l| *l > 0.0);
+            let value = |x: Option<f64>| x.map_or(format!("{:>9}", "–"), sci);
+            let text = RichText::new(format!(
+                "λ {}   ×10 every {} {unit}",
+                value(growth),
+                value(growth.map(|l| std::f64::consts::LN_10 / l)),
+            ))
+            .monospace();
+            ui.label(text).on_hover_text(
+                "λ: largest Lyapunov exponent, from the growth of the median distance while it is \
+                 still small. A steady straight line in the Divergence plot means chaos.",
+            );
+        }
+    }
+
+    /// Distance of the copies from the original over time.
+    fn divergence_plot(&self, ui: &mut egui::Ui) {
+        let Some(e) = self.sim.ensemble() else {
+            return;
+        };
+        ui.strong("log₁₀(distance / size)");
+        let stride = (e.history.len() / 1000).max(1);
+        let line = |f: &dyn Fn(&crate::sim::ensemble::Divergence) -> f64| -> Vec<[f64; 2]> {
+            e.history
+                .iter()
+                .step_by(stride)
+                .map(|d| [d.t, f(d).max(1e-17).log10()])
+                .collect()
+        };
+        Plot::new("divergence")
+            .allow_scroll(false)
+            .show(ui, |plot| {
+                for k in 0..crate::sim::ensemble::TRACKED {
+                    plot.line(
+                        Line::new("copy", line(&|d| d.tracked[k] as f64))
+                            .color(Color32::from_rgba_unmultiplied(140, 160, 190, 40))
+                            .width(1.0),
+                    );
+                }
+                for (name, points) in [("10 %", line(&|d| d.low)), ("90 %", line(&|d| d.high))] {
+                    plot.line(Line::new(name, points).color(Color32::from_rgb(150, 110, 60)));
+                }
+                plot.line(
+                    Line::new("median", line(&|d| d.median))
+                        .color(Color32::from_rgb(255, 180, 80))
+                        .width(2.0),
+                );
+            });
+    }
+
+    /// Eccentricity and inclination of the selected body.
+    fn orbit_plot(&self, ui: &mut egui::Ui) {
+        let Some((i, r)) = self.orbit.pair else {
+            return;
+        };
+        let name = |i: usize| self.sim.bodies().get(i).map_or("", |b| b.name.as_str());
+        ui.horizontal(|ui| {
+            ui.strong(format!("Orbit of {} around {}", name(i), name(r)));
+            ui.colored_label(ORBIT_E, "e");
+            ui.colored_label(ORBIT_I, "i / 90°");
+        });
+        let stride = (self.orbit.points.len() / 3000).max(1);
+        let points = |f: &dyn Fn(&(f64, f64, f64)) -> f64| -> Vec<[f64; 2]> {
+            let all = self.orbit.points.iter().step_by(stride);
+            all.map(|p| [p.0, f(p)]).collect()
+        };
+        Plot::new("orbit-plot")
+            .allow_scroll(false)
+            .include_y(0.0)
+            .include_y(1.0)
+            .show(ui, |plot| {
+                plot.line(Line::new("e", points(&|p| p.1)).color(ORBIT_E));
+                plot.line(Line::new("i / 90°", points(&|p| p.2 / 90.0)).color(ORBIT_I));
+            });
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -924,19 +1247,25 @@ impl GravityApp {
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
+        let scene = self.sim.scene();
         let texture = {
             let mut egui_renderer = rs.renderer.write();
             self.renderer.render(
                 &mut egui_renderer,
                 RenderFrame {
-                    bodies: self.sim.gpu_bodies(),
-                    count: self.sim.len() as u32,
+                    bodies: scene.0,
+                    count: scene.1,
                     camera: &self.camera,
                     settings: &self.view,
                     selected: self.selected,
                     record_trail: self.steps_this_frame > 0,
-                    trail_points: trail_points.as_deref(),
+                    // With copies on screen, all trails are sampled together, once per frame.
+                    trail_points: trail_points
+                        .as_deref()
+                        .filter(|_| self.sim.ensemble().is_none()),
                     size_px,
+                    sized: self.sim.sized(),
+                    version: self.sim.version(),
                 },
             )
         };
@@ -950,7 +1279,7 @@ impl GravityApp {
 
         let bodies = self.sim.bodies();
         if bodies.len() <= LABEL_LIMIT || self.selected.is_some() {
-            let origin = self.camera.origin(bodies);
+            let frame = self.camera.frame(bodies);
             let labelled: Box<dyn Iterator<Item = usize>> = if bodies.len() <= LABEL_LIMIT {
                 Box::new(0..bodies.len())
             } else {
@@ -961,7 +1290,7 @@ impl GravityApp {
                 if !b.alive {
                     continue;
                 }
-                if let Some(p) = self.camera.project(b.pos, origin, size) {
+                if let Some(p) = self.camera.project(b.pos, &frame, size) {
                     let at = rect.min + egui::vec2(p[0] + 8.0, p[1] - 8.0);
                     let color = if self.selected == Some(i) {
                         Color32::WHITE
@@ -1099,6 +1428,13 @@ impl eframe::App for GravityApp {
         }
         self.pending_steps = self.pending_steps.saturating_sub(self.steps_this_frame);
         self.measure_speed(dt);
+        match self.selected.and_then(|i| Some((i, self.orbit_of(i)?))) {
+            Some((i, (r, o))) if self.steps_this_frame > 0 => {
+                self.orbit.record((i, r), self.sim.time(), &o);
+            }
+            Some(_) => {}
+            None => self.orbit = OrbitHistory::default(),
+        }
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, frame));
         if self.running || self.pending_steps > 0 || self.sim.backend() == BackendKind::Gpu {
@@ -1222,17 +1558,103 @@ fn color32(c: [f32; 3]) -> Color32 {
     Color32::from_rgb(f(c[0]), f(c[1]), f(c[2]))
 }
 
-/// Drag value that works across many orders of magnitude and displays in scientific notation.
-fn sci_drag(ui: &mut egui::Ui, value: &mut f64) -> bool {
-    let speed = (value.abs() * 0.005).max(1e-12);
-    monospace(ui, |ui| {
-        ui.add(
+/// Number box of a fixed size. It shows 3 significant digits, and the exact value on hover and
+/// while editing: egui writes the text back when a box loses focus, so editing the short form
+/// would round the value.
+fn num_box<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    speed: f64,
+    short: fn(f64) -> String,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
+        // Room for the longest text `num` gives.
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let digit = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        ui.spacing_mut().interact_size.x =
+            (9.0 * digit + 2.0 * ui.spacing().button_padding.x).ceil() + 1.0;
+        // The box takes this ID, both as a button and as a text field.
+        let id = ui.next_auto_id();
+        let editing = ui.memory(|m| m.has_focus(id));
+        let shown = value.to_f64();
+        let response = ui.add(
             egui::DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false)
                 .speed(speed)
-                .custom_formatter(|v, _| sci(v, 5)),
-        )
+                .clip_text(true)
+                .custom_formatter(move |v, _| {
+                    if editing || T::INTEGRAL {
+                        exact(v)
+                    } else {
+                        short(v)
+                    }
+                }),
+        );
+        if response.clicked() || response.gained_focus() {
+            // egui selects as many characters as the short text has; select the exact one whole,
+            // so that typing replaces all of it.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(64),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), response.id);
+        }
+        if T::INTEGRAL {
+            response
+        } else {
+            response.on_hover_text(exact(shown))
+        }
     })
-    .changed()
+    .inner
+}
+
+/// Number box for any order of magnitude.
+fn sci_drag(ui: &mut egui::Ui, value: &mut f64) -> bool {
+    sci_drag_from(ui, value, 0.0)
+}
+
+/// Like [`sci_drag`], for values that may be zero: `scale` is a typical size of the value, so
+/// that dragging away from zero starts somewhere useful.
+fn sci_drag_from(ui: &mut egui::Ui, value: &mut f64, scale: f64) -> bool {
+    let speed = if *value == 0.0 {
+        (scale * 1e-3).max(1e-12)
+    } else {
+        (value.abs() * 0.005).max(1e-12)
+    };
+    num_box(ui, value, f64::MIN..=f64::MAX, speed, sci).changed()
+}
+
+/// Slider with a [`num_box`] and a label.
+fn slider<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    logarithmic: bool,
+    label: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = 80.0;
+        let bar = ui.add(
+            egui::Slider::new(value, range.clone())
+                .logarithmic(logarithmic)
+                .show_value(false),
+        );
+        let speed = if logarithmic {
+            value.to_f64().abs() * 0.01
+        } else {
+            (range.end().to_f64() - range.start().to_f64()) * 0.003
+        };
+        let speed = speed.max(if T::INTEGRAL { 0.05 } else { 1e-14 });
+        let number = num_box(ui, value, range, speed, num);
+        let label = ui.label(label);
+        bar.labelled_by(label.id) | number.labelled_by(label.id)
+    })
+    .inner
 }
 
 fn vec_drag(ui: &mut egui::Ui, v: &mut DVec3) -> bool {
@@ -1240,43 +1662,179 @@ fn vec_drag(ui: &mut egui::Ui, v: &mut DVec3) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         for c in [&mut v.x, &mut v.y, &mut v.z] {
-            changed |= monospace(ui, |ui| {
-                ui.add(
-                    egui::DragValue::new(c)
-                        .speed(speed)
-                        .custom_formatter(|x, _| sci(x, 4)),
-                )
-            })
-            .changed();
+            changed |= num_box(ui, c, f64::MIN..=f64::MAX, speed, sci).changed();
         }
     });
     changed
 }
 
-/// Run `add` with every text style set to monospace (values that update live keep their width).
-fn monospace<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.scope(|ui| {
-        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-        add(ui)
-    })
-    .inner
-}
-
-/// 1234567 → "1.23 M".
+/// 1234567 → "1.23 M": 3 significant digits at a fixed width.
 fn si(x: f64) -> String {
+    // 999.5 would round up to four digits.
     let (v, unit) = [(1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "k")]
         .into_iter()
-        .find(|(s, _)| x >= *s)
+        .find(|(s, _)| x >= 0.9995 * *s)
         .map_or((x, ""), |(s, u)| (x / s, u));
-    format!("{v:>6.2} {unit:1}")
+    if unit.is_empty() {
+        format!("{:>8}", num(v))
+    } else {
+        format!("{:>6} {unit}", num(v))
+    }
 }
 
-/// Fixed-width scientific notation: signed mantissa, two-digit signed exponent
-/// (`+1.23456e-03`), so changing values don't change the text width.
-fn sci(x: f64, digits: usize) -> String {
-    let text = format!("{x:+.digits$e}");
+/// 3 significant digits in scientific notation, always 9 characters: `+1.23e-04`.
+fn sci(x: f64) -> String {
+    let text = format!("{x:+.2e}");
     match text.split_once('e') {
         Some((mantissa, exp)) => format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap_or(0)),
-        None => text, // inf / NaN
+        None => format!("{text:>9}"), // inf / NaN
+    }
+}
+
+/// 3 significant digits, in at most 9 characters: `0.0123`, `-45.6`, `1.23e-07`.
+fn num(x: f64) -> String {
+    if x == 0.0 {
+        return "0.00".into();
+    }
+    // Format first: the exponent must be that of the rounded value.
+    let text = format!("{x:.2e}");
+    let Some((mantissa, exp)) = text.split_once('e') else {
+        return text; // inf / NaN
+    };
+    match exp.parse::<i32>().unwrap_or(0) {
+        e @ -2..=2 => format!("{x:.0$}", (2 - e) as usize),
+        e => format!("{mantissa}e{e:+03}"),
+    }
+}
+
+/// [`num`], padded so that a changing value keeps its width in monospaced text.
+fn fixed(x: f64) -> String {
+    format!("{:>9}", num(x))
+}
+
+/// Shortest text that reads back as exactly `x`.
+fn exact(x: f64) -> String {
+    let sci = x != 0.0 && !(1e-4..1e9).contains(&x.abs());
+    let single = x as f32;
+    match (f64::from(single) == x, sci) {
+        (true, false) => format!("{single}"),
+        (true, true) => format!("{single:e}"),
+        (false, false) => format!("{x}"),
+        (false, true) => format!("{x:e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_have_three_digits_and_a_fixed_width() {
+        for (x, text) in [
+            (0.0, "0.00"),
+            (1.0, "1.00"),
+            (-45.64, "-45.6"),
+            (0.012345, "0.0123"),
+            (999.4, "999"),
+            (999.9, "1.00e+03"),
+            (9.999, "10.0"),
+            (-1.2345e-7, "-1.23e-07"),
+        ] {
+            assert_eq!(num(x), text);
+            assert_eq!(fixed(x).len(), 9);
+        }
+        for (x, text) in [
+            (0.0, "+0.00e+00"),
+            (1.8, "+1.80e+00"),
+            (-45.64, "-4.56e+01"),
+            (9.999e-5, "+1.00e-04"),
+        ] {
+            assert_eq!(sci(x), text);
+        }
+        for x in [0.0, 9.0, 999.6, 1234.0, 3.3e10, 999_999.0] {
+            assert_eq!(si(x).len(), 8, "{:?}", si(x));
+        }
+    }
+
+    #[test]
+    fn exact_text_reads_back_unchanged() {
+        for x in [
+            0.1,
+            1.0 / 3.0,
+            1.6f32 as f64,
+            -1.234567890123e-13,
+            6.02e23,
+            1048576.0,
+        ] {
+            assert_eq!(exact(x).parse::<f64>().unwrap() as f32, x as f32);
+        }
+        for x in [0.1, 1.0 / 3.0, -1.234567890123e-13, 1048576.0] {
+            assert_eq!(exact(x).parse::<f64>().unwrap(), x);
+        }
+        assert_eq!(exact(1.6f32 as f64), "1.6");
+    }
+
+    /// Clicking into a number box and out again leaves the value alone, and neither the value
+    /// nor editing changes the size of the box.
+    #[test]
+    fn number_boxes_keep_their_size_and_value() {
+        let ctx = egui::Context::default();
+        let mut value = 0.012_345_678_9;
+        let mut rect = egui::Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>, value: &mut f64| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut focused = false;
+            let _ = ctx.run_ui(input, |ui| {
+                let r = num_box(ui, value, f64::MIN..=f64::MAX, 0.01, sci);
+                rect = r.rect;
+                focused = r.has_focus();
+            });
+            (rect, focused)
+        };
+        let click = |pos: egui::Pos2, pressed: bool| {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ]
+        };
+        frame(vec![], &mut value);
+        let (idle, _) = frame(vec![], &mut value);
+        frame(click(idle.center(), true), &mut value);
+        frame(click(idle.center(), false), &mut value);
+        frame(vec![], &mut value);
+        let (editing, focused) = frame(vec![], &mut value);
+        assert!(focused, "the box didn't enter edit mode");
+        let outside = idle.max + egui::vec2(50.0, 50.0);
+        frame(click(outside, true), &mut value);
+        frame(click(outside, false), &mut value);
+        let (_, focused) = frame(vec![], &mut value);
+        assert!(!focused);
+        assert_eq!(value, 0.012_345_678_9);
+        assert!(
+            (editing.width() - idle.width()).abs() < 0.5,
+            "{idle} vs {editing}"
+        );
+        // Typing replaces the whole value, not just the digits that were on show.
+        frame(click(idle.center(), true), &mut value);
+        frame(click(idle.center(), false), &mut value);
+        frame(vec![], &mut value);
+        frame(vec![egui::Event::Text("7".into())], &mut value);
+        assert_eq!(value, 7.0);
+        frame(click(outside, true), &mut value);
+        frame(click(outside, false), &mut value);
+        for mut other in [0.0, -1.234e-7, 123.4, -9.87e12] {
+            let (r, _) = frame(vec![], &mut other);
+            assert!((r.width() - idle.width()).abs() < 0.5, "{other}: {r}");
+        }
     }
 }
