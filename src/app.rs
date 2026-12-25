@@ -1578,9 +1578,16 @@ fn num_box<T: egui::emath::Numeric>(
         // The box takes this ID, both as a button and as a text field.
         let id = ui.next_auto_id();
         let editing = ui.memory(|m| m.has_focus(id));
-        let shown = value.to_f64();
-        let response = ui.add(
+        // egui may still store the typed text one frame after the edit ended.
+        let was_editing = ui.data_mut(|d| {
+            let last = d.get_temp_mut_or_default::<bool>(id.with("editing"));
+            std::mem::replace(last, editing)
+        });
+        let before = *value;
+        let shown = before.to_f64();
+        let mut response = ui.add(
             egui::DragValue::new(value)
+                .update_while_editing(false)
                 .range(range)
                 .clamp_existing_to_range(false)
                 .speed(speed)
@@ -1593,6 +1600,12 @@ fn num_box<T: egui::emath::Numeric>(
                     }
                 }),
         );
+        // Typed values only count once confirmed with Enter; anything else that ends the edit
+        // (clicking elsewhere, Tab, Escape) cancels it.
+        if (editing || was_editing) && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            *value = before;
+            response.flags.remove(egui::response::Flags::CHANGED);
+        }
         if response.clicked() || response.gained_focus() {
             // egui selects as many characters as the short text has; select the exact one whole,
             // so that typing replaces all of it.
@@ -1607,7 +1620,7 @@ fn num_box<T: egui::emath::Numeric>(
         if T::INTEGRAL {
             response
         } else {
-            response.on_hover_text(exact(shown))
+            response.on_hover_text(format!("{} · Enter to apply, Esc to cancel", exact(shown)))
         }
     })
     .inner
@@ -1828,10 +1841,35 @@ mod tests {
         frame(click(idle.center(), true), &mut value);
         frame(click(idle.center(), false), &mut value);
         frame(vec![], &mut value);
-        frame(vec![egui::Event::Text("7".into())], &mut value);
-        assert_eq!(value, 7.0);
-        frame(click(outside, true), &mut value);
-        frame(click(outside, false), &mut value);
+        // Nothing changes while typing, only on Enter.
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        frame(vec![key(egui::Key::Backspace)], &mut value);
+        frame(text("0.005"), &mut value);
+        frame(vec![], &mut value);
+        assert_eq!(value, 0.012_345_678_9);
+        frame(vec![key(egui::Key::Enter)], &mut value);
+        frame(vec![], &mut value);
+        frame(vec![], &mut value);
+        assert_eq!(value, 0.005);
+        // Clicking elsewhere or Escape drops the edit.
+        for cancel in [click(outside, true), vec![key(egui::Key::Escape)]] {
+            frame(click(idle.center(), true), &mut value);
+            frame(click(idle.center(), false), &mut value);
+            frame(vec![], &mut value);
+            frame(text("9"), &mut value);
+            frame(cancel, &mut value);
+            frame(click(outside, false), &mut value);
+            let (_, focused) = frame(vec![], &mut value);
+            assert!(!focused);
+            assert_eq!(value, 0.005);
+        }
         for mut other in [0.0, -1.234e-7, 123.4, -9.87e12] {
             let (r, _) = frame(vec![], &mut other);
             assert!((r.width() - idle.width()).abs() < 0.5, "{other}: {r}");

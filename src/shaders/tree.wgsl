@@ -7,7 +7,9 @@
 //
 // Forces are computed per group of 64 consecutive bodies. `walk` traverses the tree once per
 // group and lists the cells far enough to act as a whole (monopole + quadrupole) and the leaves
-// that must be summed body by body; `evaluate` applies the list to all 64 bodies.
+// that must be summed body by body; `evaluate` applies the list to all 64 bodies. A few groups
+// are so spread out that their list doesn't fit (sparse stars around a dense crowd): there, each
+// body walks the tree for itself instead.
 
 // Must match `TreeParams` in tree.rs.
 struct Tree {
@@ -55,6 +57,7 @@ const LEAF: u32 = 8u;
 const GROUP: u32 = 64u;
 const LIST: u32 = 4096u;        // words per group; must match tree.rs
 const HUGE: f32 = 3e38;
+const OVERFLOW: u32 = 0xffffffffu; // cell count of a group that needs more than LIST
 
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -175,10 +178,11 @@ fn walk(@builtin(global_invocation_id) gid: vec3<u32>) {
             var open = false;
             if c.w >= 0.0 {
                 let d = max(max(lo - c.xyz, c.xyz - hi), vec3<f32>(0.0));
-                // Nearly full list: settle for coarse cells rather than drop anything. The
-                // nodes left to visit then number at most a few per level.
-                let full = cells + leaves > LIST - 128u;
-                if dot(d, d) > c.w * c.w || full {
+                if cells + leaves + 2u >= LIST {
+                    cells = OVERFLOW;
+                    break;
+                }
+                if dot(d, d) > c.w * c.w {
                     lists[list + 2u + cells] = level_at(level).x + i;
                     cells += 1u;
                 } else if level == 0u {
@@ -205,6 +209,71 @@ fn walk(@builtin(global_invocation_id) gid: vec3<u32>) {
     lists[list + 1u] = leaves;
 }
 
+/// Acceleration and potential (without G) at `p` due to a distant cell: exact expansion of the
+/// softened potential to second order.
+fn from_cell(p: vec3<f32>, q: vec4<f32>, s0: vec4<f32>, s1: vec2<f32>) -> vec4<f32> {
+    let d = q.xyz - p;
+    let inv = inverseSqrt(dot(d, d) + T.eps2);
+    let inv2 = inv * inv;
+    let inv3 = inv * inv2;
+    let sd = vec3<f32>(
+        s0.x * d.x + s0.w * d.y + s1.x * d.z,
+        s0.w * d.x + s0.y * d.y + s1.y * d.z,
+        s1.x * d.x + s1.y * d.y + s0.z * d.z,
+    );
+    let trace = s0.x + s0.y + s0.z;
+    let dsd = dot(d, sd) * inv2;
+    return vec4<f32>(
+        inv3 * (d * (q.w + inv2 * (7.5 * dsd - 1.5 * trace)) - 3.0 * inv2 * sd),
+        -q.w * inv - inv3 * (1.5 * dsd - 0.5 * trace),
+    );
+}
+
+/// The same due to one body; zero for the body at `p` itself.
+fn from_body(p: vec3<f32>, s: vec4<f32>) -> vec4<f32> {
+    let d = s.xyz - p;
+    let d2 = dot(d, d);
+    let inv = select(0.0, inverseSqrt(d2 + T.eps2), d2 > 0.0);
+    let m_inv = s.w * inv;
+    return vec4<f32>(d * (m_inv * inv * inv), -m_inv);
+}
+
+/// The same due to everything, walking the tree for this point alone.
+fn from_tree(p: vec3<f32>) -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    var level = T.top;
+    var i = 0u;
+    while i < level_at(level).y {
+        let at = level_at(level).x + i;
+        let c = crit[at];
+        var open = false;
+        if c.w >= 0.0 {
+            let d = c.xyz - p;
+            if dot(d, d) > c.w * c.w {
+                sum += from_cell(p, vec4<f32>(c.xyz, nodes[at].lo.w), nodes[at].s0, nodes[at].s1.xy);
+            } else if level == 0u {
+                for (var k = i * LEAF; k < min((i + 1u) * LEAF, T.n); k++) {
+                    let s = spos[k];
+                    sum += from_body(p, vec4<f32>(s.xyz, max(s.w, 0.0)));
+                }
+            } else {
+                open = true;
+            }
+        }
+        if open {
+            level -= 1u;
+            i *= 2u;
+        } else {
+            i += 1u;
+            while level < T.top && (i & 1u) == 0u {
+                i >>= 1u;
+                level += 1u;
+            }
+        }
+    }
+    return sum;
+}
+
 var<workgroup> counts: vec2<u32>;
 var<workgroup> tile: array<vec4<f32>, 64>;
 var<workgroup> tile_s0: array<vec4<f32>, 64>;
@@ -219,16 +288,22 @@ fn evaluate(
     if li == 0u {
         counts = vec2<u32>(lists[list], lists[list + 1u]);
     }
-    let count = workgroupUniformLoad(&counts);
+    var count = workgroupUniformLoad(&counts);
+    let overflow = count.x == OVERFLOW;
+    if overflow {
+        count = vec2<u32>(0u);
+    }
     let slot = (T.first + wid.x) * GROUP + li;
     var p = vec4<f32>(0.0, 0.0, 0.0, -1.0);
     if slot < T.n {
         p = spos[slot];
     }
-    var a = vec3<f32>(0.0);
-    var phi = 0.0;
+    var sum = vec4<f32>(0.0); // acceleration, potential
+    if overflow && p.w >= 0.0 {
+        sum = from_tree(p.xyz);
+    }
 
-    // Far cells: exact expansion of the softened potential to second order.
+    // Far cells.
     for (var t = 0u; t < count.x; t += 64u) {
         if t + li < count.x {
             let c = lists[list + 2u + t + li];
@@ -239,22 +314,7 @@ fn evaluate(
         workgroupBarrier();
         let m = min(64u, count.x - t);
         for (var k = 0u; k < m; k++) {
-            let q = tile[k];
-            let s0 = tile_s0[k];
-            let s1 = tile_s1[k];
-            let d = q.xyz - p.xyz;
-            let inv = inverseSqrt(dot(d, d) + T.eps2);
-            let inv2 = inv * inv;
-            let inv3 = inv * inv2;
-            let sd = vec3<f32>(
-                s0.x * d.x + s0.w * d.y + s1.x * d.z,
-                s0.w * d.x + s0.y * d.y + s1.y * d.z,
-                s1.x * d.x + s1.y * d.y + s0.z * d.z,
-            );
-            let trace = s0.x + s0.y + s0.z;
-            let dsd = dot(d, sd) * inv2;
-            phi -= q.w * inv + inv3 * (1.5 * dsd - 0.5 * trace);
-            a += inv3 * (d * (q.w + inv2 * (7.5 * dsd - 1.5 * trace)) - 3.0 * inv2 * sd);
+            sum += from_cell(p.xyz, tile[k], tile_s0[k], tile_s1[k]);
         }
         workgroupBarrier();
     }
@@ -273,13 +333,7 @@ fn evaluate(
         tile[li] = q;
         workgroupBarrier();
         for (var k = 0u; k < 64u; k++) {
-            let s = tile[k];
-            let d = s.xyz - p.xyz;
-            let d2 = dot(d, d);
-            let inv = select(0.0, inverseSqrt(d2 + T.eps2), d2 > 0.0); // skips the body itself
-            let m_inv = s.w * inv;
-            phi -= m_inv;
-            a += d * (m_inv * inv * inv);
+            sum += from_body(p.xyz, tile[k]);
         }
         workgroupBarrier();
     }
@@ -288,8 +342,8 @@ fn evaluate(
         return;
     }
     let b = order[slot];
-    a *= T.g;
-    acc[b] = vec4<f32>(a, phi * T.g);
+    let a = sum.xyz * T.g;
+    acc[b] = vec4<f32>(a, sum.w * T.g);
     let v = vel[b];
     if v.w != 0.0 {
         vel[b] = vec4<f32>(v.xyz + a * T.kick2, v.w);

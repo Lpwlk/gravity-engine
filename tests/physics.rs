@@ -2,7 +2,7 @@ use glam::DVec3;
 use gravity_engine::headless;
 use gravity_engine::sim::cpu::CpuEngine;
 use gravity_engine::sim::diagnostics::measure;
-use gravity_engine::sim::presets::Preset;
+use gravity_engine::sim::presets::{Preset, Rng};
 use gravity_engine::sim::{BackendKind, Body, Edit, Integrator, SimParams, Simulation, Solver};
 
 fn energy(engine: &mut CpuEngine, bodies: &[Body], p: &SimParams) -> f64 {
@@ -870,4 +870,56 @@ fn galaxy_trio_conserves_energy() {
     if let Some((_, drift)) = run_galaxies(Preset::GalaxyTrio, 16.0) {
         assert!(drift.abs() < 1e-3, "energy drift {drift}");
     }
+}
+
+/// All three galaxies collide, at the same time: none is left out to be stripped from afar.
+#[test]
+fn galaxy_trio_meets_at_the_centre() {
+    let Some((device, queue)) = gpu() else { return };
+    let s = Preset::GalaxyTrio.build(3_000, 1);
+    let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+    sim.advance(0);
+    sim.sync();
+    let mut widest = f64::MAX;
+    while sim.time() < 7.0 {
+        sim.advance(25);
+        sim.sync();
+        let cores: Vec<DVec3> = (sim.bodies().iter())
+            .filter(|b| b.name.ends_with("core"))
+            .map(|b| b.pos)
+            .collect();
+        let side = |i: usize, j: usize| (cores[i] - cores[j]).length();
+        widest = widest.min(side(0, 1).max(side(1, 2)).max(side(2, 0)));
+    }
+    eprintln!("all three cores within {widest:.2} of each other");
+    assert!(widest < 0.8, "{widest}");
+}
+
+/// Sparse stars around a dense crowd: groups of neighbours span the whole crowd, and would need
+/// far longer interaction lists than there is room for. Their forces must stay right even so.
+#[test]
+fn barnes_hut_handles_spread_out_groups() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut s = Preset::GalaxyTrio.build(120_000, 1);
+    let mut rng = Rng::new(5);
+    // The three disks on top of each other, heavy cores included, with a few stars far out.
+    for (i, b) in s.bodies.iter_mut().enumerate() {
+        let centre = b.pos.normalize_or_zero() * 2.2;
+        b.pos = (b.pos - centre) * 0.5 + rng.unit_vector() * 0.3;
+        if i % 1_500 == 7 {
+            b.pos = rng.unit_vector() * rng.range(0.9, 1.5);
+        }
+    }
+    let (exact, _) = gpu_forces(&device, &queue, &s, Solver::Direct, 0.6);
+    let (tree, _) = gpu_forces(&device, &queue, &s, Solver::BarnesHut, 0.6);
+    let mut err: Vec<f64> = (tree.iter().zip(&exact))
+        .map(|(a, b)| (*a - *b).length() / b.length())
+        .collect();
+    err.sort_by(f64::total_cmp);
+    let (p99, worst) = (err[err.len() * 99 / 100], err[err.len() - 1]);
+    eprintln!("spread-out groups: 99 % {p99:.1e}, worst {worst:.1e}");
+    assert!(
+        p99 < 1.5e-2 && worst < 1e-2,
+        "99 % {p99:.1e}, worst {worst:.1e}"
+    );
 }

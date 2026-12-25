@@ -269,8 +269,9 @@ impl Preset {
             Self::GalaxyTilted => "The galaxy collision with one disk in the plane of the orbit and the \
                  other tilted out of it: edge-on to it at 90°, and spinning backwards at 180°."
                 .into(),
-            Self::GalaxyTrio => "Three disk galaxies, each tilted its own way, spiral in towards their \
-                 common centre. The knob is their speed: 1 would keep perfect point masses circling."
+            Self::GalaxyTrio => "Three disk galaxies, each tilted its own way, fall together and all collide at \
+                 the centre at once. The knob is their sideways speed: lower is more head-on, and \
+                 at 1 they circle each other instead (until that breaks down)."
                 .into(),
             Self::HaloGalaxy => "A disk of stars with a bulge, in a live dark matter halo (violet). The \
                  halo steadies the disk: set its mass to 0 and a bar soon forms and stirs it up. \
@@ -859,33 +860,29 @@ fn galaxy_flyby(n: usize, seed: u64, closest: f64) -> Scenario {
     s
 }
 
-/// Three galaxies on a triangle, turning at `speed` × the speed that would keep it rigid.
+/// Three galaxies on an equilateral triangle, turning at `speed` × the speed that would keep it
+/// rigid. Distances, speeds and tilts are all equal, so the triangle shrinks evenly and the three
+/// reach the centre together: point masses would come within speed² / (2 − speed²) of their
+/// starting distances.
 fn galaxy_trio(n: usize, seed: u64, speed: f64) -> Scenario {
-    let radius = 2.6;
+    let radius = 2.2;
     let v_circ = ((CORE_MASS + DISK_MASS) / (3f64.sqrt() * radius)).sqrt();
-    // Slightly unequal distances, so that they don't all meet at the centre at once.
-    let galaxy = |k: usize, scale: f64, normal: DVec3, color| {
+    let galaxy = |k: usize, color| {
         let out = DQuat::from_rotation_z(TAU * k as f64 / 3.0 + 0.5) * DVec3::X;
-        (
-            out * radius * scale,
-            DVec3::Z.cross(out) * speed * v_circ,
-            normal,
-            color,
-        )
+        let along = DVec3::Z.cross(out);
+        // Each disk leans 35° its own way.
+        let normal = DQuat::from_axis_angle(along, 35f64.to_radians()) * DVec3::Z;
+        (out * radius, along * speed * v_circ, normal, color)
     };
     let mut s = galaxy_encounter(
         "galaxy-trio",
         n,
         seed,
-        &[
-            galaxy(0, 1.0, DVec3::new(0.2, -0.4, 0.9), BLUE),
-            galaxy(1, 1.12, DVec3::new(-0.8, 0.1, 0.6), ORANGE),
-            galaxy(2, 0.92, DVec3::new(0.3, 0.7, -0.6), PINK),
-        ],
+        &[galaxy(0, BLUE), galaxy(1, ORANGE), galaxy(2, PINK)],
     );
     // The cores meet closely, again and again: with 0.025 the fixed step can't follow them.
     s.params.softening = 0.05;
-    s.view.distance = 9.0;
+    s.view.distance = 8.0;
     s
 }
 

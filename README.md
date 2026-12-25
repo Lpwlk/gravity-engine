@@ -82,7 +82,7 @@ so integration errors largely cancel and the plot shows the perturbation.
 | Many bodies | plummer, galaxies, collapse | Scalable N (GPU above 1 024 bodies). |
 | | galaxy-flyby | A fast, unbound encounter that both disks survive. The knob is the closest approach. |
 | | galaxies-tilted | The galaxies collision with an adjustable angle between the disks (90° by default). |
-| | galaxy-trio | Three galaxies falling together. The knob is their speed, as a fraction of the circular speed. |
+| | galaxy-trio | Three galaxies that all collide at the centre at once. The knob is their sideways speed, as a fraction of the circular speed: lower is more head-on. |
 | | halo-galaxy | Disk, bulge and live dark matter halo, close to equilibrium. The knob is halo mass / disk mass; at 0 the disk is unstable. |
 
 The few-body presets use an **adaptive time step** (CPU backend, up to 1 024 bodies). Each
