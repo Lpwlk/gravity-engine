@@ -80,6 +80,9 @@ so integration errors largely cancel and the plot shows the perturbation.
 | | trojans | Asteroids around Jupiter's L4 and L5, in a view that turns with Jupiter. |
 | | kozai-lidov | A planet and a tilted companion star; the Orbit plot shows e and i trading places. The knob is the tilt. |
 | Many bodies | plummer, galaxies, collapse | Scalable N (GPU above 1 024 bodies). |
+| | galaxy-flyby | A fast, unbound encounter that both disks survive. The knob is the closest approach. |
+| | galaxies-tilted | The galaxies collision with an adjustable angle between the disks (90° by default). |
+| | galaxy-trio | Three galaxies falling together. The knob is their speed, as a fraction of the circular speed. |
 | | halo-galaxy | Disk, bulge and live dark matter halo, close to equilibrium. The knob is halo mass / disk mass; at 0 the disk is unstable. |
 
 The few-body presets use an **adaptive time step** (CPU backend, up to 1 024 bodies). Each

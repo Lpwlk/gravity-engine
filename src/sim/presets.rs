@@ -118,6 +118,9 @@ pub enum Preset {
     SolarSystem,
     Plummer,
     GalaxyCollision,
+    GalaxyFlyby,
+    GalaxyTilted,
+    GalaxyTrio,
     RotatingCollapse,
     HaloGalaxy,
     KozaiLidov,
@@ -136,7 +139,7 @@ pub struct Knob {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 19] = [
+    pub const ALL: [Preset; 22] = [
         Self::FigureEight,
         Self::FigureEightPerturbed,
         Self::FigureEightUnequal,
@@ -154,6 +157,9 @@ impl Preset {
         Self::KozaiLidov,
         Self::Plummer,
         Self::GalaxyCollision,
+        Self::GalaxyFlyby,
+        Self::GalaxyTilted,
+        Self::GalaxyTrio,
         Self::HaloGalaxy,
         Self::RotatingCollapse,
     ];
@@ -168,9 +174,13 @@ impl Preset {
             | Self::Pythagorean => "Few bodies",
             Self::Periodic(_) => "Periodic three-body orbits",
             Self::SolarSystem | Self::SaturnRings | Self::Trojans | Self::KozaiLidov => "Planetary",
-            Self::Plummer | Self::GalaxyCollision | Self::HaloGalaxy | Self::RotatingCollapse => {
-                "Many bodies"
-            }
+            Self::Plummer
+            | Self::GalaxyCollision
+            | Self::GalaxyFlyby
+            | Self::GalaxyTilted
+            | Self::GalaxyTrio
+            | Self::HaloGalaxy
+            | Self::RotatingCollapse => "Many bodies",
         }
     }
 
@@ -186,6 +196,9 @@ impl Preset {
             Self::SolarSystem => "solar".into(),
             Self::Plummer => "plummer".into(),
             Self::GalaxyCollision => "galaxies".into(),
+            Self::GalaxyFlyby => "galaxy-flyby".into(),
+            Self::GalaxyTilted => "galaxies-tilted".into(),
+            Self::GalaxyTrio => "galaxy-trio".into(),
             Self::RotatingCollapse => "collapse".into(),
             Self::HaloGalaxy => "halo-galaxy".into(),
             Self::KozaiLidov => "kozai-lidov".into(),
@@ -209,6 +222,9 @@ impl Preset {
             Self::SolarSystem => "Solar System (J2000)".into(),
             Self::Plummer => "Plummer cluster".into(),
             Self::GalaxyCollision => "Galaxy collision".into(),
+            Self::GalaxyFlyby => "Galaxy flyby".into(),
+            Self::GalaxyTilted => "Galaxy collision · tilted disks".into(),
+            Self::GalaxyTrio => "Three galaxies".into(),
             Self::RotatingCollapse => "Rotating cold collapse".into(),
             Self::HaloGalaxy => "Galaxy in a dark matter halo".into(),
             Self::KozaiLidov => "Kozai–Lidov triple".into(),
@@ -246,6 +262,16 @@ impl Preset {
                 .into(),
             Self::Plummer => "Star cluster in virial equilibrium (Hénon units: G = M = 1, E = −1/4).".into(),
             Self::GalaxyCollision => "Two disk galaxies on a bound encounter. Watch the tidal tails form.".into(),
+            Self::GalaxyFlyby => "Two disk galaxies pass each other too fast to be captured, spinning \
+                 against their orbit, which weakens the tides. Both come out as recognisable disks. \
+                 Lower the closest approach to damage them more."
+                .into(),
+            Self::GalaxyTilted => "The galaxy collision with one disk in the plane of the orbit and the \
+                 other tilted out of it: edge-on to it at 90°, and spinning backwards at 180°."
+                .into(),
+            Self::GalaxyTrio => "Three disk galaxies, each tilted its own way, spiral in towards their \
+                 common centre. The knob is their speed: 1 would keep perfect point masses circling."
+                .into(),
             Self::HaloGalaxy => "A disk of stars with a bulge, in a live dark matter halo (violet). The \
                  halo steadies the disk: set its mass to 0 and a bar soon forms and stirs it up. \
                  Units: disk mass = disk scale length = G = 1."
@@ -270,7 +296,10 @@ impl Preset {
     pub fn n_range(self) -> Option<(usize, usize, usize)> {
         match self {
             Self::Plummer => Some((16, 1_048_576, 4_096)),
-            Self::GalaxyCollision => Some((1_024, 1_048_576, 16_384)),
+            Self::GalaxyCollision | Self::GalaxyFlyby | Self::GalaxyTilted => {
+                Some((1_024, 1_048_576, 16_384))
+            }
+            Self::GalaxyTrio => Some((1_536, 1_048_576, 24_576)),
             Self::RotatingCollapse => Some((256, 1_048_576, 16_384)),
             Self::HaloGalaxy => Some((4_096, 1_048_576, 100_000)),
             Self::Trojans => Some((256, 65_536, 4_000)),
@@ -293,6 +322,9 @@ impl Preset {
             Self::FigureEightPerturbed => knob("velocity scale", 0.5, 1.5, 0.92, false),
             Self::FigureEightUnequal => knob("mass of C", 0.1, 5.0, 1.4, true),
             Self::FigureEightIntruder => knob("intruder mass", 0.001, 3.0, 0.3, true),
+            Self::GalaxyFlyby => knob("closest approach", 0.3, 3.0, 1.6, false),
+            Self::GalaxyTilted => knob("tilt between disks (°)", 0.0, 180.0, 90.0, false),
+            Self::GalaxyTrio => knob("speed / circular speed", 0.0, 1.0, 0.5, false),
             Self::HaloGalaxy => knob("halo mass / disk mass", 0.0, 30.0, 10.0, false),
             Self::KozaiLidov => knob("inclination (°)", 0.0, 90.0, 75.0, false),
             Self::Trojans => knob("Jupiter's mass × real", 0.1, 50.0, 1.0, true),
@@ -318,6 +350,9 @@ impl Preset {
             Self::SolarSystem => solar_system(),
             Self::Plummer => plummer(n, seed),
             Self::GalaxyCollision => galaxy_collision(n, seed),
+            Self::GalaxyFlyby => galaxy_flyby(n, seed, knob),
+            Self::GalaxyTilted => galaxy_tilted(n, seed, knob),
+            Self::GalaxyTrio => galaxy_trio(n, seed, knob),
             Self::RotatingCollapse => rotating_collapse(n, seed),
             Self::HaloGalaxy => halo_galaxy(n, seed, knob),
             Self::KozaiLidov => kozai_lidov(knob),
@@ -701,43 +736,38 @@ fn disk_galaxy(
     out
 }
 
-fn galaxy_collision(n: usize, seed: u64) -> Scenario {
+const CORE_MASS: f64 = 1.0;
+const DISK_MASS: f64 = 0.1;
+const BLUE: [f32; 3] = [0.55, 0.7, 1.0];
+const ORANGE: [f32; 3] = [1.0, 0.68, 0.42];
+const PINK: [f32; 3] = [1.0, 0.45, 0.7];
+
+/// Position, velocity, spin axis and colour of one galaxy in an encounter.
+type Galaxy = (DVec3, DVec3, DVec3, [f32; 3]);
+
+/// `n` bodies shared between equal disk galaxies of radius 1.
+fn galaxy_encounter(name: &str, n: usize, seed: u64, galaxies: &[Galaxy]) -> Scenario {
     let mut rng = Rng::new(seed);
-    let (core, disk) = (1.0, 0.1);
-    let separation = DVec3::new(4.0, 1.4, 0.0);
-    // 85 % of the parabolic speed: a bound, merging encounter.
-    let v_rel = DVec3::new(
-        -0.85 * (2.0 * 2.0 * (core + disk) / separation.length()).sqrt(),
-        0.0,
-        0.0,
-    );
-    let half = n.saturating_sub(2) / 2;
-    let tilt = DQuat::from_rotation_x(0.45);
-    let mut bodies = disk_galaxy(
-        &mut rng,
-        "A",
-        half,
-        core,
-        disk,
-        -separation / 2.0,
-        -v_rel / 2.0,
-        tilt * DVec3::Z,
-        [0.55, 0.7, 1.0],
-    );
-    bodies.extend(disk_galaxy(
-        &mut rng,
-        "B",
-        n.saturating_sub(2) - half,
-        core,
-        disk,
-        separation / 2.0,
-        v_rel / 2.0,
-        DVec3::new(0.35, -0.6, 0.72),
-        [1.0, 0.68, 0.42],
-    ));
+    let mut bodies = Vec::with_capacity(n);
+    let mut stars = n.saturating_sub(galaxies.len());
+    for (i, &(centre, vel, normal, color)) in galaxies.iter().enumerate() {
+        let share = stars / (galaxies.len() - i);
+        stars -= share;
+        bodies.extend(disk_galaxy(
+            &mut rng,
+            ["A", "B", "C"][i],
+            share,
+            CORE_MASS,
+            DISK_MASS,
+            centre,
+            vel,
+            normal,
+            color,
+        ));
+    }
     to_com_frame(&mut bodies);
     Scenario {
-        name: format!("galaxy-collision-{n}"),
+        name: format!("{name}-{n}"),
         bodies,
         params: SimParams {
             dt: 0.002,
@@ -761,6 +791,102 @@ fn galaxy_collision(n: usize, seed: u64) -> Scenario {
             ..Default::default()
         },
     }
+}
+
+/// Separation and relative speed of the bound, merging encounter: 85 % of the parabolic speed.
+fn merging_orbit() -> (DVec3, DVec3) {
+    let separation = DVec3::new(4.0, 1.4, 0.0);
+    let mu = 2.0 * (CORE_MASS + DISK_MASS);
+    let speed = 0.85 * (2.0 * mu / separation.length()).sqrt();
+    (separation, DVec3::new(-speed, 0.0, 0.0))
+}
+
+fn galaxy_collision(n: usize, seed: u64) -> Scenario {
+    let (sep, vel) = merging_orbit();
+    let normal_a = DQuat::from_rotation_x(0.45) * DVec3::Z;
+    let normal_b = DVec3::new(0.35, -0.6, 0.72);
+    galaxy_encounter(
+        "galaxy-collision",
+        n,
+        seed,
+        &[
+            (-sep / 2.0, -vel / 2.0, normal_a, BLUE),
+            (sep / 2.0, vel / 2.0, normal_b, ORANGE),
+        ],
+    )
+}
+
+/// The same orbit as `galaxy_collision`, with one disk in the orbital plane and the other tilted.
+fn galaxy_tilted(n: usize, seed: u64, tilt_deg: f64) -> Scenario {
+    let (sep, vel) = merging_orbit();
+    let normal_b = DQuat::from_rotation_y(tilt_deg.to_radians()) * DVec3::Z;
+    let mut s = galaxy_encounter(
+        "galaxies-tilted",
+        n,
+        seed,
+        &[
+            (-sep / 2.0, -vel / 2.0, DVec3::Z, BLUE),
+            (sep / 2.0, vel / 2.0, normal_b, ORANGE),
+        ],
+    );
+    s.view.pitch = 0.5; // low enough to see both disks' inclination
+    s
+}
+
+/// A hyperbolic encounter with the given closest approach (for point masses). The disks spin
+/// against the orbit, so stars don't keep pace with the passing galaxy and few are pulled out.
+fn galaxy_flyby(n: usize, seed: u64, closest: f64) -> Scenario {
+    let mu = 2.0 * (CORE_MASS + DISK_MASS);
+    let (eccentricity, start) = (1.4, 6.0);
+    // Conservation of energy and angular momentum between closest approach and the start.
+    let v2 = mu * (2.0 / start + (eccentricity - 1.0) / closest);
+    let across = (mu * closest * (1.0 + eccentricity)).sqrt() / start;
+    let inward = (v2 - across * across).max(0.0).sqrt();
+    // Turned so that the closest approach happens near the middle of the view.
+    let turn = DQuat::from_rotation_z(0.35);
+    let sep = turn * DVec3::X * start;
+    let vel = turn * DVec3::new(-inward, across, 0.0);
+    let mut s = galaxy_encounter(
+        "galaxy-flyby",
+        n,
+        seed,
+        &[
+            (-sep / 2.0, -vel / 2.0, DVec3::new(0.3, 0.3, -1.0), BLUE),
+            (sep / 2.0, vel / 2.0, DVec3::new(-0.4, 0.2, -1.0), ORANGE),
+        ],
+    );
+    s.view.distance = 10.0;
+    s
+}
+
+/// Three galaxies on a triangle, turning at `speed` × the speed that would keep it rigid.
+fn galaxy_trio(n: usize, seed: u64, speed: f64) -> Scenario {
+    let radius = 2.6;
+    let v_circ = ((CORE_MASS + DISK_MASS) / (3f64.sqrt() * radius)).sqrt();
+    // Slightly unequal distances, so that they don't all meet at the centre at once.
+    let galaxy = |k: usize, scale: f64, normal: DVec3, color| {
+        let out = DQuat::from_rotation_z(TAU * k as f64 / 3.0 + 0.5) * DVec3::X;
+        (
+            out * radius * scale,
+            DVec3::Z.cross(out) * speed * v_circ,
+            normal,
+            color,
+        )
+    };
+    let mut s = galaxy_encounter(
+        "galaxy-trio",
+        n,
+        seed,
+        &[
+            galaxy(0, 1.0, DVec3::new(0.2, -0.4, 0.9), BLUE),
+            galaxy(1, 1.12, DVec3::new(-0.8, 0.1, 0.6), ORANGE),
+            galaxy(2, 0.92, DVec3::new(0.3, 0.7, -0.6), PINK),
+        ],
+    );
+    // The cores meet closely, again and again: with 0.025 the fixed step can't follow them.
+    s.params.softening = 0.05;
+    s.view.distance = 9.0;
+    s
 }
 
 fn rotating_collapse(n: usize, seed: u64) -> Scenario {

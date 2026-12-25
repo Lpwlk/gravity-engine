@@ -824,3 +824,50 @@ fn halo_galaxy_starts_in_equilibrium() {
         assert!((b / a - 1.0).abs() < 0.15, "{a} → {b}");
     }
 }
+
+/// Share of each galaxy's stars within 1.2 (the disks start with radius 1) of their own core.
+fn stars_kept(bodies: &[Body]) -> Vec<f64> {
+    (bodies.iter().filter(|b| b.name.ends_with("core")))
+        .map(|core| {
+            let stars = format!("{} star", &core.name[..1]);
+            let mine = || bodies.iter().filter(|b| b.name.starts_with(&stars));
+            let near = mine().filter(|b| (b.pos - core.pos).length() < 1.2);
+            near.count() as f64 / mine().count() as f64
+        })
+        .collect()
+}
+
+fn run_galaxies(preset: Preset, until: f64) -> Option<(Vec<f64>, f64)> {
+    let (device, queue) = gpu()?;
+    let s = preset.build(3_000, 1);
+    let mut sim = Simulation::new(&device, &queue, s.bodies, s.params, BackendKind::Gpu);
+    sim.advance(0);
+    sim.sync();
+    while sim.time() < until {
+        sim.advance(100);
+        sim.sync();
+    }
+    let kept = stars_kept(sim.bodies());
+    let drift = sim.diagnostics().latest().unwrap().de_rel;
+    eprintln!("{preset:?}: kept {kept:.2?}, ΔE/E = {drift:.1e}");
+    Some((kept, drift))
+}
+
+/// Both galaxies survive the flyby; the bound collision strips them.
+#[test]
+fn galaxy_flyby_keeps_the_disks_together() {
+    let Some((flyby, _)) = run_galaxies(Preset::GalaxyFlyby, 10.0) else {
+        return;
+    };
+    let (collision, _) = run_galaxies(Preset::GalaxyCollision, 10.0).unwrap();
+    assert!(flyby.iter().all(|&k| k > 0.75), "{flyby:?}");
+    assert!(collision.iter().all(|&k| k < 0.6), "{collision:?}");
+}
+
+/// The three heavy cores pass each other closely without the step losing track of them.
+#[test]
+fn galaxy_trio_conserves_energy() {
+    if let Some((_, drift)) = run_galaxies(Preset::GalaxyTrio, 16.0) {
+        assert!(drift.abs() < 1e-3, "energy drift {drift}");
+    }
+}
