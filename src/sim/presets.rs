@@ -12,6 +12,8 @@ use super::params::{BackendKind, Integrator, SimParams, Solver};
 #[derive(Clone, Debug)]
 pub struct ViewHints {
     pub distance: f32,
+    /// Camera azimuth (radians).
+    pub yaw: f32,
     /// Camera elevation above the XY plane (radians).
     pub pitch: f32,
     pub follow: Option<usize>,
@@ -23,6 +25,8 @@ pub struct ViewHints {
     pub trails: bool,
     pub trail_len: u32,
     pub trail_alpha: f32,
+    /// Only the first bodies, up to this many, leave trails.
+    pub max_trail_bodies: u32,
     /// Pacing by steps: steps per frame (an upper bound under the frame budget).
     pub steps_per_frame: u32,
     /// Pacing by simulated time: time units per real second. Takes precedence over
@@ -41,6 +45,7 @@ impl Default for ViewHints {
     fn default() -> Self {
         Self {
             distance: 5.0,
+            yaw: -1.2,
             pitch: 0.5,
             follow: None,
             corotate: None,
@@ -49,6 +54,7 @@ impl Default for ViewHints {
             trails: true,
             trail_len: 512,
             trail_alpha: 0.3,
+            max_trail_bodies: 1024,
             steps_per_frame: 4,
             speed: None,
             point_px: 5.0,
@@ -282,8 +288,10 @@ impl Preset {
                  over hundreds of orbits. Watch e and i in the Orbit plot."
                 .into(),
             Self::Trojans => "Asteroids sharing Jupiter's orbit, 60° ahead of it (Greeks) and behind \
-                 (Trojans), with some main-belt asteroids inside. The view turns with Jupiter, so \
-                 their slow tadpole-shaped swings around L4 and L5 show. AU, yr."
+                 (Trojans), with some main-belt asteroids inside. The view turns with Jupiter, \
+                 so Jupiter stands still and only motion relative to it shows. Asteroids take \
+                 about 150 years to swing around L4 or L5 in a tadpole shape: switch trails on (T) \
+                 to follow eight of them. Jupiter's orbit is made circular. AU, yr."
                 .into(),
             Self::SaturnRings => "Massless ring particles from the C ring to the F ring, and the moons that \
                  shape them: Pan keeps the Encke gap open, Prometheus and Pandora disturb the F ring. \
@@ -1035,6 +1043,10 @@ fn saturn_rings(n: usize, seed: u64, moon_mass: f64) -> Scenario {
 }
 
 /// Jupiter's Trojan asteroids, seen in the frame that turns with Jupiter.
+///
+/// Jupiter's orbit is made circular (really e = 0.048), so that it stands still in that frame and
+/// the tadpole orbits aren't hidden under a yearly wobble. A few asteroids on near-circular orbits
+/// come first and are the only ones to leave trails (once switched on): one tadpole each.
 fn trojans(n: usize, seed: u64, jupiter_mass: f64) -> Scenario {
     let mut rng = Rng::new(seed);
     let g = 4.0 * PI * PI;
@@ -1042,7 +1054,7 @@ fn trojans(n: usize, seed: u64, jupiter_mass: f64) -> Scenario {
     let a_jupiter = 5.202_887;
     let el = Elements {
         a: a_jupiter,
-        e: 0.048_386,
+        e: 0.0,
         inc: 0.0,
         raan: 0.0,
         argp: 0.0,
@@ -1057,16 +1069,34 @@ fn trojans(n: usize, seed: u64, jupiter_mass: f64) -> Scenario {
             .with_radius(0.08)
             .with_color([0.95, 0.75, 0.55]),
     ];
+    for start in [70.0, 82.0, 96.0, 112.0] {
+        for (name, side, color) in [
+            ("Greek", 1.0, [0.35, 0.8, 1.0]),
+            ("Trojan", -1.0, [1.0, 0.5, 0.25]),
+        ] {
+            let el = Elements {
+                mean_anomaly: f64::to_radians(side * start),
+                ..el
+            };
+            let (p, v) = elements_to_state(&el, g * (1.0 + mass));
+            bodies.push(
+                Body::new(format!("{name} tracer {start}°"), 0.0, p, v)
+                    .with_radius(0.04)
+                    .with_color(color),
+            );
+        }
+    }
+    let traced = bodies.len() as u32;
     for i in bodies.len()..n {
         // Two camps 60° ahead of and behind Jupiter, plus some of the main belt for contrast.
         let (name, a, lead, color) = match i % 5 {
-            0 | 1 => ("Greek", a_jupiter, 60.0, [0.35, 0.8, 1.0]),
-            2 | 3 => ("Trojan", a_jupiter, -60.0, [1.0, 0.5, 0.25]),
+            0 | 1 => ("Greek", a_jupiter, 60.0, [0.12, 0.3, 0.4]),
+            2 | 3 => ("Trojan", a_jupiter, -60.0, [0.4, 0.19, 0.09]),
             _ => (
                 "belt",
                 rng.range(2.2, 3.3),
                 rng.range(-180.0, 180.0),
-                [0.3, 0.3, 0.33],
+                [0.16, 0.16, 0.18],
             ),
         };
         let spread = if name == "belt" { 0.0 } else { 1.0 };
@@ -1096,13 +1126,18 @@ fn trojans(n: usize, seed: u64, jupiter_mass: f64) -> Scenario {
         backend: default_backend(n),
         time_unit: "yr",
         view: ViewHints {
-            distance: 15.0,
-            pitch: 1.3,
+            // From straight above, with Jupiter on the right.
+            distance: 17.0,
+            yaw: -PI as f32 / 2.0,
+            pitch: 1.55,
             follow: Some(0),
             corotate: Some((1, 0)),
-            trail_len: 512,
-            trail_alpha: 0.03,
-            steps_per_frame: 8,
+            // Off at first. When switched on: about one full swing (150 years) at 60 fps.
+            trails: false,
+            trail_len: 2048,
+            trail_alpha: 0.6,
+            max_trail_bodies: traced,
+            speed: Some(5.0),
             point_px: 2.5,
             glow: 0.8,
             ..Default::default()

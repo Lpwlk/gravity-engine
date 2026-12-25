@@ -77,7 +77,7 @@ so integration errors largely cancel and the plot shows the perturbation.
 | Periodic three-body orbits | butterfly-i, moth-i, yin-yang-ia, goggles, dragonfly, bumblebee | Šuvakov & Dmitrašinović (2013). Unstable: they keep their shape for a few periods, then break up. The knob perturbs one velocity. |
 | Planetary | solar | J2000 elements, AU / yr / M☉. |
 | | saturn | Massless ring particles (C to F ring) and six moons. The moons are 300× too heavy by default (knob), so that their effect shows sooner. |
-| | trojans | Asteroids around Jupiter's L4 and L5, in a view that turns with Jupiter. |
+| | trojans | Asteroids around Jupiter's L4 and L5, in a view that turns with Jupiter (on a circular orbit here). Switch trails on (T) to see the tadpole orbits of eight of them. |
 | | kozai-lidov | A planet and a tilted companion star; the Orbit plot shows e and i trading places. The knob is the tilt. |
 | Many bodies | plummer, galaxies, collapse | Scalable N (GPU above 1 024 bodies). |
 | | galaxy-flyby | A fast, unbound encounter that both disks survive. The knob is the closest approach. |

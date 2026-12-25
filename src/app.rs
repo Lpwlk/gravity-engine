@@ -200,6 +200,7 @@ impl GravityApp {
         let v = &s.view;
         self.camera = Camera {
             distance: v.distance,
+            yaw: v.yaw,
             pitch: v.pitch,
             follow: v.follow,
             corotate: v.corotate,
@@ -212,6 +213,7 @@ impl GravityApp {
             trails: v.trails,
             trail_len: v.trail_len,
             trail_alpha: v.trail_alpha,
+            max_trail_bodies: v.max_trail_bodies,
             trail_ref: v.trail_ref,
             grid: v.grid,
             color_by_speed: v.color_by_speed,
@@ -1305,6 +1307,50 @@ impl GravityApp {
                         color,
                     );
                 }
+            }
+        }
+        // A turning view looks like an ordinary one with odd motion, so say so, and mark the
+        // points that stand still in it.
+        let pair = self.camera.corotate;
+        if let Some((a, b)) = pair.and_then(|(a, b)| Some((bodies.get(a)?, bodies.get(b)?))) {
+            let grey = Color32::from_gray(170);
+            let font = egui::FontId::proportional(12.0);
+            painter.text(
+                rect.left_top() + egui::vec2(12.0, 10.0),
+                egui::Align2::LEFT_TOP,
+                format!("View turns with {} around {}", a.name, b.name),
+                egui::FontId::proportional(14.0),
+                grey,
+            );
+            let frame = self.camera.frame(bodies);
+            let mark = |pos: DVec3, name: &str, cross: bool| {
+                let Some(p) = self.camera.project(pos, &frame, size) else {
+                    return;
+                };
+                let c = rect.min + egui::vec2(p[0], p[1]);
+                if cross {
+                    for d in [egui::vec2(5.0, 5.0), egui::vec2(5.0, -5.0)] {
+                        painter.line_segment([c - d, c + d], (1.5, Color32::WHITE));
+                    }
+                }
+                let at = c + egui::vec2(8.0, -8.0);
+                // A dark copy underneath keeps the name readable over a crowd of bodies.
+                for (shift, color) in [(1.0, Color32::BLACK), (0.0, Color32::WHITE)] {
+                    let at = at + egui::Vec2::splat(shift);
+                    painter.text(at, egui::Align2::LEFT_BOTTOM, name, font.clone(), color);
+                }
+            };
+            if bodies.len() > LABEL_LIMIT {
+                mark(a.pos, &a.name, false);
+                mark(b.pos, &b.name, false);
+            }
+            // L4 leads and L5 trails, in the direction `a` goes round. They are only stable (and
+            // worth marking) next to a much lighter body.
+            if a.mass * 25.0 < b.mass {
+                let (d, v) = (a.pos - b.pos, a.vel - b.vel);
+                let ahead = (d.x * v.y - d.y * v.x).signum() * std::f64::consts::FRAC_PI_3;
+                mark(b.pos + glam::DQuat::from_rotation_z(ahead) * d, "L4", true);
+                mark(b.pos + glam::DQuat::from_rotation_z(-ahead) * d, "L5", true);
             }
         }
         if !self.running {

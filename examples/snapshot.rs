@@ -35,6 +35,7 @@ fn main() {
     let v = &scenario.view;
     let camera = Camera {
         distance: v.distance,
+        yaw: v.yaw,
         pitch: v.pitch,
         follow: v.follow,
         corotate: v.corotate,
@@ -47,6 +48,7 @@ fn main() {
         trails: v.trails,
         trail_len: v.trail_len,
         trail_alpha: v.trail_alpha,
+        max_trail_bodies: v.max_trail_bodies,
         trail_ref: v.trail_ref,
         grid: v.grid,
         color_by_speed: v.color_by_speed,
